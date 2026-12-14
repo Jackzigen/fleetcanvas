@@ -606,4 +606,175 @@ describe('CollabStateMachine — 协作状态机跃迁单测', () => {
     expect(atDone.agents).toHaveLength(10);
     expect(atDone.stats.doneCount).toBe(10);
   });
+
+  it('15. 回归 2: 嵌套 Worktree 最长路径前缀匹配与权威映射纠正错误别名', () => {
+    const now = 1_700_000_000_000;
+    const makeNestedProject = () => ({
+      projects: [
+        { id: 'proj-nested', name: 'repo', path: '/repo', hostId: 'local', kind: 'git' as const }
+      ],
+      workspaces: [
+        {
+          id: 'ws-main',
+          projectId: 'proj-nested',
+          projectName: 'repo',
+          name: 'main',
+          path: '/repo',
+          branch: 'main',
+          kind: 'worktree' as const,
+          hostId: 'local',
+          repoKey: '/repo/.git',
+          isGitRepo: true,
+          dirtyFiles: [],
+          modules: [],
+          testStatus: 'unknown' as const,
+          lastActivityAt: null
+        },
+        {
+          id: 'ws-feature',
+          projectId: 'proj-nested',
+          projectName: 'repo',
+          name: 'feature',
+          path: '/repo/.worktrees/feature',
+          branch: 'feat/nested',
+          kind: 'worktree' as const,
+          hostId: 'local',
+          repoKey: '/repo/.git',
+          isGitRepo: true,
+          dirtyFiles: [],
+          modules: [],
+          testStatus: 'unknown' as const,
+          lastActivityAt: null
+        }
+      ]
+    });
+
+    // 1. Both /repo and /repo/.worktrees/feature exist (parent listed FIRST):
+    // editing a file inside /repo/.worktrees/feature MUST attribute to ws-feature, not ws-main!
+    const sm = new CollabStateMachine({ mode: 'plugin' });
+    const nested = makeNestedProject();
+    sm.ingestProjectsAndWorkspaces(nested.projects, nested.workspaces, now);
+
+    const afterChildEdit = sm.applyToolHook(
+      'before',
+      {
+        agent: 'claude',
+        workspaceId: 'raw-wt-feature',
+        terminalId: 'term-feature',
+        tool: 'Edit',
+        input: { file_path: '/repo/.worktrees/feature/src/auth/login.ts' }
+      },
+      now + 100
+    );
+
+    const featureAgent = afterChildEdit.agents.find((a) => a.terminalId === 'term-feature');
+    const featureCursor = afterChildEdit.cursors.find((c) => c.agentId === featureAgent?.id);
+    expect(featureAgent?.workspaceId).toBe('ws-feature');
+    expect(featureCursor?.workspaceId).toBe('ws-feature');
+    expect(featureCursor?.filePath).toBe('src/auth/login.ts');
+    expect(sm.resolveWorkspaceId('raw-wt-feature')).toBe('ws-feature');
+
+    // Sibling path with shared prefix (/repo/.worktrees/feature-other) must NOT match /repo/.worktrees/feature
+    const afterSiblingEdit = sm.applyToolHook(
+      'before',
+      {
+        agent: 'codex',
+        workspaceId: 'raw-wt-other',
+        terminalId: 'term-other',
+        tool: 'Read',
+        input: { file_path: '/repo/.worktrees/feature-other/src/index.ts' }
+      },
+      now + 200
+    );
+    const otherAgent = afterSiblingEdit.agents.find((a) => a.terminalId === 'term-other');
+    expect(otherAgent?.workspaceId).toBe('ws-main');
+
+    // 2. Stale inferred alias cached BEFORE nested worktree appeared MUST be corrected by:
+    // (a) longest-prefix match once nested worktree appears, and
+    // (b) authoritative workspace mapping (`registerWorkspaceAlias` / `ingestAgents`)
+    const smHeal = new CollabStateMachine({ mode: 'plugin' });
+    smHeal.ingestProjectsAndWorkspaces(nested.projects, [nested.workspaces[0]!], now);
+
+    // Before ws-feature exists, raw-wt-sub heuristically falls back to ws-main
+    smHeal.applyToolHook(
+      'before',
+      {
+        agent: 'claude',
+        workspaceId: 'raw-wt-sub',
+        terminalId: 'term-sub',
+        tool: 'Edit',
+        input: { file_path: '/repo/.worktrees/feature/src/early.ts' }
+      },
+      now + 300
+    );
+    expect(smHeal.resolveWorkspaceId('raw-wt-sub')).toBe('ws-main');
+
+    // Now ws-feature is discovered and ingested
+    smHeal.ingestProjectsAndWorkspaces(nested.projects, nested.workspaces, now + 400);
+
+    // Next edit in nested worktree self-heals inferred alias & agent attribution to ws-feature
+    const healedByPath = smHeal.applyToolHook(
+      'before',
+      {
+        agent: 'claude',
+        workspaceId: 'raw-wt-sub',
+        terminalId: 'term-sub',
+        tool: 'Edit',
+        input: { file_path: '/repo/.worktrees/feature/src/healed.ts' }
+      },
+      now + 500
+    );
+    const healedAgent = healedByPath.agents.find((a) => a.terminalId === 'term-sub');
+    const healedCursor = healedByPath.cursors.find((c) => c.agentId === healedAgent?.id);
+    expect(healedAgent?.workspaceId).toBe('ws-feature');
+    expect(healedCursor?.workspaceId).toBe('ws-feature');
+    expect(healedCursor?.filePath).toBe('src/healed.ts');
+    expect(smHeal.resolveWorkspaceId('raw-wt-sub')).toBe('ws-feature');
+
+    // Authoritative mapping (`registerWorkspaceAlias`) corrects any prior wrong alias even on relative file paths
+    smHeal.registerWorkspaceAlias('raw-wt-auth', 'ws-main', { authoritative: false });
+    expect(smHeal.resolveWorkspaceId('raw-wt-auth')).toBe('ws-main');
+    smHeal.registerWorkspaceAlias('raw-wt-auth', 'ws-feature');
+    expect(smHeal.resolveWorkspaceId('raw-wt-auth')).toBe('ws-feature');
+
+    const afterAuthFix = smHeal.applyToolHook(
+      'before',
+      {
+        agent: 'claude',
+        workspaceId: 'raw-wt-auth',
+        terminalId: 'term-auth',
+        tool: 'Edit',
+        input: { file_path: 'src/relative.ts' }
+      },
+      now + 600
+    );
+    expect(afterAuthFix.agents.find((a) => a.terminalId === 'term-auth')?.workspaceId).toBe('ws-feature');
+
+    // Authoritative `ingestAgents` workspace also corrects stale inferred alias instead of being clobbered back
+    smHeal.registerWorkspaceAlias('raw-wt-poll', 'ws-main', { authoritative: false });
+    smHeal.ingestAgents(
+      [
+        makeAgent({
+          id: 'sess-poll',
+          terminalId: 'term-poll',
+          workspaceId: 'ws-feature',
+          projectId: 'proj-nested'
+        })
+      ],
+      now + 700
+    );
+    const afterPollHook = smHeal.applyToolHook(
+      'before',
+      {
+        agent: 'claude',
+        workspaceId: 'raw-wt-poll',
+        terminalId: 'term-poll',
+        tool: 'Edit',
+        input: { file_path: 'src/poll-guarded.ts' }
+      },
+      now + 800
+    );
+    expect(afterPollHook.agents.find((a) => a.id === 'sess-poll')?.workspaceId).toBe('ws-feature');
+    expect(smHeal.resolveWorkspaceId('raw-wt-poll')).toBe('ws-feature');
+  });
 });

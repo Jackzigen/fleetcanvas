@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -374,6 +374,129 @@ describe('Tier 1C GitScanAdapter — 真实 Git Worktree 扫描、故障保留�
     expect(missing.status).toBe('error');
     expect(missing.isGitRepo).toBe(false);
     expect(missing.error).toBeTruthy();
+  });
+
+  it('回归 3: 损坏的 .git（目录元数据损坏 / worktree gitfile 损坏 / folder workspace 接入的 Git 目录损坏）保留冲突并标为 degraded', async () => {
+    const base = createTempDir('fc-corrupt-git-');
+    const mainRepo = path.join(base, 'repo-main');
+    const wt2 = path.join(base, 'repo-wt-billing');
+    mkdirSync(mainRepo, { recursive: true });
+
+    const git = (args: string[], cwd = mainRepo) =>
+      execFileSync('git', args, {
+        cwd,
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'FleetCanvas Test',
+          GIT_AUTHOR_EMAIL: 'test@fleetcanvas.local',
+          GIT_COMMITTER_NAME: 'FleetCanvas Test',
+          GIT_COMMITTER_EMAIL: 'test@fleetcanvas.local'
+        }
+      });
+
+    git(['init', '-b', 'main']);
+    mkdirSync(path.join(mainRepo, 'src/auth'), { recursive: true });
+    writeFileSync(path.join(mainRepo, 'src/auth/middleware.ts'), 'export const check = () => true;\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+    git(['worktree', 'add', '-b', 'feat/billing', wt2]);
+
+    // Both worktrees modify the same file -> real cross-worktree conflict
+    writeFileSync(path.join(mainRepo, 'src/auth/middleware.ts'), 'export const check = () => "main-edit";\n');
+    writeFileSync(path.join(wt2, 'src/auth/middleware.ts'), 'export const check = () => "billing-edit";\n');
+
+    const now = 1_700_000_000_000;
+    const sm = new CollabStateMachine({ mode: 'watch' });
+    const folderSubdir = path.join(mainRepo, 'src');
+
+    // Register mainRepo/src as a `folder` workspace pointing into a Git repo + wt2 as a `worktree`
+    const makeWorkspaces = () => [
+      {
+        id: 'folder-git',
+        projectId: 'p1',
+        projectName: 'repo',
+        name: 'src-folder',
+        path: folderSubdir,
+        branch: null,
+        kind: 'folder' as const,
+        hostId: 'local',
+        repoKey: null,
+        isGitRepo: false,
+        dirtyFiles: [],
+        modules: [],
+        testStatus: 'unknown' as const,
+        lastActivityAt: null
+      },
+      {
+        id: 'wt-billing',
+        projectId: 'p1',
+        projectName: 'repo',
+        name: 'feat-billing',
+        path: wt2,
+        branch: 'feat/billing',
+        kind: 'worktree' as const,
+        hostId: 'local',
+        repoKey: null,
+        isGitRepo: true,
+        dirtyFiles: [],
+        modules: [],
+        testStatus: 'unknown' as const,
+        lastActivityAt: null
+      }
+    ];
+
+    sm.ingestProjectsAndWorkspaces(
+      [{ id: 'p1', name: 'repo', path: mainRepo, hostId: 'local', kind: 'git' }],
+      makeWorkspaces(),
+      now
+    );
+
+    const initialScans = await Promise.all([
+      scanWorkspaceGit('folder-git', folderSubdir, { now: now + 1000 }),
+      scanWorkspaceGit('wt-billing', wt2, { now: now + 1000 })
+    ]);
+    const afterInitial = sm.applyGitScan(initialScans, now + 1000, { scanGeneration: 1 });
+    expect(afterInitial.conflicts).toHaveLength(1);
+    expect(afterInitial.conflicts[0]?.filePath).toBe('src/auth/middleware.ts');
+    expect(afterInitial.sourceHealth.gitScan.status).toBe('connected');
+    expect(afterInitial.workspaces.find((w) => w.id === 'folder-git')?.isGitRepo).toBe(true);
+
+    // Subsequent workspace poll with `kind: 'folder', isGitRepo: false` MUST preserve Git enrichment & conflict
+    const afterRefresh = sm.ingestProjectsAndWorkspaces(
+      [{ id: 'p1', name: 'repo', path: mainRepo, hostId: 'local', kind: 'git' }],
+      makeWorkspaces(),
+      now + 1500
+    );
+    expect(afterRefresh.workspaces.find((w) => w.id === 'folder-git')?.isGitRepo).toBe(true);
+    expect(afterRefresh.conflicts).toHaveLength(1);
+
+    // 1. Corrupt mainRepo/.git/HEAD (real git emits `fatal: not a git repository (or any of the parent directories): .git`)
+    writeFileSync(path.join(mainRepo, '.git', 'HEAD'), 'corrupted-head\n');
+    const corruptMainScan = await scanWorkspaceGit('folder-git', folderSubdir, { now: now + 2000 });
+    expect(corruptMainScan.status).toBe('error');
+    expect(corruptMainScan.error).toContain('Git 元数据损坏');
+
+    const afterCorruptHead = sm.applyGitScan([corruptMainScan], now + 2000, { scanGeneration: 2 });
+    expect(afterCorruptHead.conflicts).toHaveLength(1);
+    expect(afterCorruptHead.sourceHealth.gitScan.status).toBe('degraded');
+    expect(afterCorruptHead.workspaces.find((w) => w.id === 'folder-git')?.scanStale).toBe(true);
+    expect(afterCorruptHead.workspaces.find((w) => w.id === 'folder-git')?.dirtyFiles).toHaveLength(1);
+
+    // 2. Delete mainRepo/.git/HEAD completely while .git directory still exists -> STILL degraded, NOT not-git
+    unlinkSync(path.join(mainRepo, '.git', 'HEAD'));
+    const deletedHeadScan = await scanWorkspaceGit('folder-git', mainRepo, { now: now + 2500 });
+    expect(deletedHeadScan.status).toBe('error');
+
+    // 3. Corrupt worktree `.git` gitfile to point to a missing admin dir -> STILL error + degraded + conflicts preserved
+    writeFileSync(path.join(wt2, '.git'), 'gitdir: /nonexistent/corrupted-worktree\n');
+    const corruptWtScan = await scanWorkspaceGit('wt-billing', wt2, { now: now + 3000 });
+    expect(corruptWtScan.status).toBe('error');
+
+    const afterCorruptWt = sm.applyGitScan([corruptWtScan], now + 3000, { scanGeneration: 3 });
+    expect(afterCorruptWt.conflicts).toHaveLength(1);
+    expect(afterCorruptWt.sourceHealth.gitScan.status).toBe('degraded');
+    expect(afterCorruptWt.workspaces.find((w) => w.id === 'wt-billing')?.scanStale).toBe(true);
   });
 });
 

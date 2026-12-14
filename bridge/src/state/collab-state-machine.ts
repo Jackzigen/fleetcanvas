@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import {
   deriveModulePath,
   extractFilePathFromToolInput,
@@ -74,6 +75,54 @@ export interface SubagentSpawnInput {
 
 export type SnapshotListener = (snapshot: CollabSnapshot) => void;
 
+interface WorkspaceAliasEntry {
+  canonicalId: string;
+  authoritative: boolean;
+}
+
+function normalizePathForPrefixMatch(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, '/');
+  if (!trimmed) return '';
+  const normalized = path.posix.normalize(trimmed);
+  if (normalized === '/') return '/';
+  return normalized.replace(/\/+$/, '');
+}
+
+function extractRawFilePathFromToolInput(rawInput: unknown): string | null {
+  if (!rawInput) return null;
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return extractRawFilePathFromToolInput(parsed);
+    } catch {
+      return trimmed;
+    }
+  }
+  if (typeof rawInput === 'object') {
+    const record = rawInput as Record<string, unknown>;
+    const candidateKeys = [
+      'file_path',
+      'filePath',
+      'path',
+      'Path',
+      'target_file',
+      'TargetFile',
+      'file',
+      'filename',
+      'filepath'
+    ];
+    for (const key of candidateKeys) {
+      const value = record[key];
+      if (typeof value === 'string' && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Deterministic Collaboration State Machine managing four first-class states:
  * 1. Presence (agents & subagents lifecycle)
@@ -98,7 +147,8 @@ export class CollabStateMachine {
 
   private projects = new Map<string, ProjectGroup>();
   private workspaces = new Map<string, WorkspaceNode>();
-  private workspaceAliases = new Map<string, string>();
+  private workspaceAliases = new Map<string, WorkspaceAliasEntry>();
+  private authoritativeWorkspaceAgents = new Set<string>();
   private agents = new Map<string, PresenceRecord>();
   private cursors = new Map<string, CursorState>();
   private lastRealtimeSeqByAgent = new Map<string, number>();
@@ -146,12 +196,43 @@ export class CollabStateMachine {
 
   /**
    * Maps a raw Orca workspace/worktree ID to its canonical `workspace.list` ID (e.g. `identity:...`).
+   * Authoritative mappings (default) always supersede prior inferred or stale aliases;
+   * inferred mappings never overwrite an existing valid authoritative alias.
    */
-  registerWorkspaceAlias(rawWorkspaceId: string, canonicalWorkspaceId: string): void {
+  registerWorkspaceAlias(
+    rawWorkspaceId: string,
+    canonicalWorkspaceId: string,
+    options?: { authoritative?: boolean }
+  ): void {
     const raw = rawWorkspaceId.trim();
     const canonical = canonicalWorkspaceId.trim();
     if (!raw || !canonical || raw === canonical) return;
-    this.workspaceAliases.set(raw, canonical);
+    const authoritative = options?.authoritative ?? true;
+    const existing = this.workspaceAliases.get(raw);
+    if (
+      !authoritative &&
+      existing?.authoritative &&
+      this.workspaces.has(existing.canonicalId)
+    ) {
+      return;
+    }
+    this.workspaceAliases.set(raw, { canonicalId: canonical, authoritative });
+  }
+
+  private getAuthoritativeWorkspaceAlias(rawId: string): string | null {
+    const entry = this.workspaceAliases.get(rawId);
+    if (entry && entry.authoritative && this.workspaces.has(entry.canonicalId)) {
+      return entry.canonicalId;
+    }
+    return null;
+  }
+
+  private getInferredWorkspaceAlias(rawId: string): string | null {
+    const entry = this.workspaceAliases.get(rawId);
+    if (entry && !entry.authoritative && this.workspaces.has(entry.canonicalId)) {
+      return entry.canonicalId;
+    }
+    return null;
   }
 
   resolveWorkspaceId(
@@ -160,30 +241,42 @@ export class CollabStateMachine {
   ): string | null {
     if (rawId) {
       if (this.workspaces.has(rawId)) return rawId;
-      const mapped = this.workspaceAliases.get(rawId);
-      if (mapped && this.workspaces.has(mapped)) return mapped;
+      const entry = this.workspaceAliases.get(rawId);
+      if (entry && entry.authoritative && this.workspaces.has(entry.canonicalId)) {
+        return entry.canonicalId;
+      }
       if (fallbackKnownId && this.workspaces.has(fallbackKnownId)) {
         return fallbackKnownId;
       }
-      return mapped ?? rawId;
+      if (entry && this.workspaces.has(entry.canonicalId)) {
+        return entry.canonicalId;
+      }
+      return entry?.canonicalId ?? rawId;
     }
     return fallbackKnownId ?? null;
   }
 
   private findWorkspaceByFilePath(rawInput: unknown): WorkspaceNode | undefined {
-    const candidatePath = extractFilePathFromToolInput(rawInput);
-    if (!candidatePath) return undefined;
-    const normalizedInput =
-      typeof rawInput === 'object' && rawInput !== null
-        ? (['file_path', 'filePath', 'path', 'target_file']
-            .map((k) => (rawInput as Record<string, unknown>)[k])
-            .find((v): v is string => typeof v === 'string') ?? '')
-            .replace(/\\/g, '/')
-        : '';
+    const rawFilePath = extractRawFilePathFromToolInput(rawInput);
+    if (!rawFilePath) return undefined;
+    const normalizedInput = normalizePathForPrefixMatch(rawFilePath);
     if (!normalizedInput) return undefined;
-    for (const ws of this.workspaces.values()) {
-      const wsRoot = ws.path.replace(/\\/g, '/').replace(/\/+$/, '');
-      if (wsRoot && (normalizedInput === wsRoot || normalizedInput.startsWith(`${wsRoot}/`))) {
+
+    // Longest path prefix wins so nested worktrees (e.g. /repo/.worktrees/feature)
+    // always take precedence over their parent workspace (/repo).
+    const sortedWorkspaces = Array.from(this.workspaces.values())
+      .map((ws) => ({
+        ws,
+        root: normalizePathForPrefixMatch(ws.path)
+      }))
+      .filter((entry) => entry.root.length > 0)
+      .sort((a, b) => b.root.length - a.root.length);
+
+    for (const { ws, root } of sortedWorkspaces) {
+      if (
+        normalizedInput === root ||
+        (root === '/' ? normalizedInput.startsWith('/') : normalizedInput.startsWith(`${root}/`))
+      ) {
         return ws;
       }
     }
@@ -249,6 +342,10 @@ export class CollabStateMachine {
       const prevNewAt = this.lastStatusReceivedAtByAgent.get(newId) ?? 0;
       this.lastStatusReceivedAtByAgent.set(newId, Math.max(prevNewAt, oldStatusAt));
     }
+    if (this.authoritativeWorkspaceAgents.has(oldId)) {
+      this.authoritativeWorkspaceAgents.delete(oldId);
+      this.authoritativeWorkspaceAgents.add(newId);
+    }
   }
 
   private pruneDisconnectedAgents(now: number): boolean {
@@ -263,6 +360,7 @@ export class CollabStateMachine {
         this.gateReasons.delete(agent.id);
         this.lastRealtimeSeqByAgent.delete(agent.id);
         this.lastStatusReceivedAtByAgent.delete(agent.id);
+        this.authoritativeWorkspaceAgents.delete(agent.id);
         removed = true;
       } else {
         disconnected.push(agent);
@@ -280,6 +378,7 @@ export class CollabStateMachine {
         this.gateReasons.delete(victim.id);
         this.lastRealtimeSeqByAgent.delete(victim.id);
         this.lastStatusReceivedAtByAgent.delete(victim.id);
+        this.authoritativeWorkspaceAgents.delete(victim.id);
         removed = true;
       }
     }
@@ -356,6 +455,7 @@ export class CollabStateMachine {
     this.projects.clear();
     this.workspaces.clear();
     this.workspaceAliases.clear();
+    this.authoritativeWorkspaceAgents.clear();
     this.agents.clear();
     this.cursors.clear();
     this.lastRealtimeSeqByAgent.clear();
@@ -390,7 +490,7 @@ export class CollabStateMachine {
         ...ws,
         repoKey: ws.repoKey ?? (samePath ? prev.repoKey : null),
         worktreeKey: ws.worktreeKey ?? (samePath ? (prev.worktreeKey ?? null) : null),
-        isGitRepo: ws.isGitRepo ?? (samePath ? prev.isGitRepo : false),
+        isGitRepo: ws.isGitRepo || (samePath ? prev.isGitRepo : false),
         dirtyFiles:
           ws.dirtyFiles.length > 0 ? ws.dirtyFiles : (samePath ? prev.dirtyFiles : []),
         modules: ws.modules.length > 0 ? ws.modules : (samePath ? prev.modules : []),
@@ -403,8 +503,8 @@ export class CollabStateMachine {
     this.workspaces = nextWorkspaces;
 
     // Clean out workspace aliases pointing to workspaces that no longer exist
-    for (const [rawId, canonicalId] of this.workspaceAliases.entries()) {
-      if (!this.workspaces.has(canonicalId)) {
+    for (const [rawId, entry] of this.workspaceAliases.entries()) {
+      if (!this.workspaces.has(entry.canonicalId)) {
         this.workspaceAliases.delete(rawId);
       }
     }
@@ -512,6 +612,9 @@ export class CollabStateMachine {
       };
 
       this.agents.set(agent.id, merged);
+      if (merged.workspaceId && this.workspaces.has(merged.workspaceId)) {
+        this.authoritativeWorkspaceAgents.add(agent.id);
+      }
 
       if (!prev) {
         this.pushActivity('agent', `${merged.name} 已上线（${merged.modelBadge}）`, now, {
@@ -640,6 +743,12 @@ export class CollabStateMachine {
 
     const kind = event.agentKind ?? prev?.agentKind ?? 'agent';
     const name = event.name ?? prev?.name ?? `${formatModelBadge(kind)} 同事`;
+    const directOrAuthEventWs =
+      event.workspaceId && this.workspaces.has(event.workspaceId)
+        ? event.workspaceId
+        : event.workspaceId
+          ? this.getAuthoritativeWorkspaceAlias(event.workspaceId)
+          : null;
     const workspaceId = this.resolveWorkspaceId(event.workspaceId, prev?.workspaceId ?? null);
     const ws = workspaceId ? this.workspaces.get(workspaceId) : undefined;
 
@@ -647,9 +756,15 @@ export class CollabStateMachine {
       event.workspaceId &&
       prev?.workspaceId &&
       this.workspaces.has(prev.workspaceId) &&
-      !this.workspaces.has(event.workspaceId)
+      !this.workspaces.has(event.workspaceId) &&
+      !this.getAuthoritativeWorkspaceAlias(event.workspaceId)
     ) {
-      this.registerWorkspaceAlias(event.workspaceId, prev.workspaceId);
+      this.registerWorkspaceAlias(event.workspaceId, prev.workspaceId, {
+        authoritative: this.authoritativeWorkspaceAgents.has(resolvedId)
+      });
+    }
+    if (directOrAuthEventWs) {
+      this.authoritativeWorkspaceAgents.add(resolvedId);
     }
 
     const next: PresenceRecord = {
@@ -721,19 +836,32 @@ export class CollabStateMachine {
    * Preserves canonical `workspace.list` IDs even when tool hooks deliver raw worktree IDs.
    */
   applyToolHook(phase: 'before' | 'after', event: ToolHookEventInput, now = Date.now()): CollabSnapshot {
-    const resolvedEventWs = this.resolveWorkspaceId(event.workspaceId);
+    const directEventWs =
+      event.workspaceId && this.workspaces.has(event.workspaceId) ? event.workspaceId : null;
+    const authAliasEventWs =
+      !directEventWs && event.workspaceId
+        ? this.getAuthoritativeWorkspaceAlias(event.workspaceId)
+        : null;
+    const authoritativeEventWs = directEventWs ?? authAliasEventWs;
+    const pathMatchedWs = this.findWorkspaceByFilePath(event.input);
+    const inferredAliasEventWs =
+      !authoritativeEventWs && event.workspaceId
+        ? this.getInferredWorkspaceAlias(event.workspaceId)
+        : null;
 
-    // Match existing agent by explicit agentId, terminalId, or (canonical workspaceId + agent kind)
+    // Match existing agent by explicit agentId, terminalId, or (resolved workspace + agent kind)
     let matchedAgent: PresenceRecord | undefined = this.findExistingAgent({
       id: event.agentId,
       terminalId: event.terminalId
     });
 
-    if (!matchedAgent && resolvedEventWs) {
+    const lookupWsId = authoritativeEventWs ?? pathMatchedWs?.id ?? inferredAliasEventWs;
+    if (!matchedAgent && lookupWsId) {
       for (const a of this.agents.values()) {
         if (
-          a.workspaceId === resolvedEventWs &&
-          a.agentKind.toLowerCase() === event.agent.toLowerCase()
+          a.workspaceId === lookupWsId &&
+          a.agentKind.toLowerCase() === event.agent.toLowerCase() &&
+          (!event.terminalId || !a.terminalId || a.terminalId === event.terminalId)
         ) {
           matchedAgent = a;
           break;
@@ -741,32 +869,40 @@ export class CollabStateMachine {
       }
     }
 
-    // Determine canonical workspaceId without letting raw unmapped hook IDs overwrite canonical IDs
+    const matchedAgentWs =
+      matchedAgent?.workspaceId && this.workspaces.has(matchedAgent.workspaceId)
+        ? matchedAgent.workspaceId
+        : null;
+    const matchedAgentWsIsAuthoritative =
+      matchedAgent !== undefined &&
+      matchedAgentWs !== null &&
+      this.authoritativeWorkspaceAgents.has(matchedAgent.id);
+
+    // Determine canonical workspaceId:
+    // 1. Direct canonical workspace ID or authoritative alias always wins (correcting stale aliases)
+    // 2. Authoritative agent workspace (from workspace.list/agents.list/status) beats inferred aliases & corrects them
+    // 3. Longest-prefix file path match beats stale inferred aliases (e.g. nested worktree under parent repo)
+    // 4. Non-authoritative agent workspace or inferred alias fallback
     let workspaceId: string | null = null;
-    if (matchedAgent?.workspaceId && this.workspaces.has(matchedAgent.workspaceId)) {
-      if (event.workspaceId && this.workspaces.has(event.workspaceId)) {
-        workspaceId = event.workspaceId;
-      } else if (resolvedEventWs && this.workspaces.has(resolvedEventWs)) {
-        workspaceId = resolvedEventWs;
-      } else {
-        // Hook passed a raw worktree ID while matched agent has canonical workspaceListId -> learn alias & preserve canonical!
-        if (event.workspaceId) {
-          this.registerWorkspaceAlias(event.workspaceId, matchedAgent.workspaceId);
-        }
-        workspaceId = matchedAgent.workspaceId;
+    if (authoritativeEventWs) {
+      workspaceId = authoritativeEventWs;
+    } else if (matchedAgentWsIsAuthoritative && matchedAgentWs) {
+      if (event.workspaceId) {
+        this.registerWorkspaceAlias(event.workspaceId, matchedAgentWs, { authoritative: true });
       }
-    } else if (resolvedEventWs && this.workspaces.has(resolvedEventWs)) {
-      workspaceId = resolvedEventWs;
+      workspaceId = matchedAgentWs;
+    } else if (pathMatchedWs) {
+      if (event.workspaceId) {
+        this.registerWorkspaceAlias(event.workspaceId, pathMatchedWs.id, { authoritative: false });
+      }
+      workspaceId = pathMatchedWs.id;
+    } else if (matchedAgentWs) {
+      if (event.workspaceId) {
+        this.registerWorkspaceAlias(event.workspaceId, matchedAgentWs, { authoritative: false });
+      }
+      workspaceId = matchedAgentWs;
     } else {
-      const pathMatchedWs = this.findWorkspaceByFilePath(event.input);
-      if (pathMatchedWs) {
-        if (event.workspaceId) {
-          this.registerWorkspaceAlias(event.workspaceId, pathMatchedWs.id);
-        }
-        workspaceId = pathMatchedWs.id;
-      } else {
-        workspaceId = matchedAgent?.workspaceId ?? resolvedEventWs ?? null;
-      }
+      workspaceId = inferredAliasEventWs ?? matchedAgent?.workspaceId ?? event.workspaceId ?? null;
     }
 
     const agentId =
@@ -774,6 +910,10 @@ export class CollabStateMachine {
       event.agentId ??
       event.terminalId ??
       `${workspaceId ?? 'global'}:${event.agent}`;
+
+    if (authoritativeEventWs) {
+      this.authoritativeWorkspaceAgents.add(agentId);
+    }
 
     const ws = workspaceId ? this.workspaces.get(workspaceId) : undefined;
 

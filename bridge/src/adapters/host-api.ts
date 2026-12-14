@@ -90,6 +90,11 @@ export class HostApiAdapter {
     this.stateMachine.registerWorkspaceAlias(raw, canonical);
   }
 
+  private resolveAuthoritativeWorkspaceId(rawId: string | null | undefined): string | null {
+    if (!rawId) return null;
+    return this.workspaceAliases.get(rawId) ?? rawId;
+  }
+
   private resolveWorkspaceId(rawId: string | null | undefined): string | null {
     if (!rawId) return null;
     const mapped = this.workspaceAliases.get(rawId);
@@ -163,7 +168,8 @@ export class HostApiAdapter {
         if (data.workspaceId && data.workspaceListId) {
           this.registerWorkspaceAlias(data.workspaceId, data.workspaceListId);
         }
-        const workspaceId = data.workspaceListId ?? this.resolveWorkspaceId(data.workspaceId);
+        const workspaceId =
+          data.workspaceListId ?? this.resolveAuthoritativeWorkspaceId(data.workspaceId);
         const agentId =
           data.sessionId ??
           data.terminalId ??
@@ -198,7 +204,7 @@ export class HostApiAdapter {
         if (parsed.success) {
           this.stateMachine.applyToolHook('before', {
             agent: parsed.data.agent,
-            workspaceId: this.resolveWorkspaceId(parsed.data.workspaceId),
+            workspaceId: this.resolveAuthoritativeWorkspaceId(parsed.data.workspaceId),
             terminalId: parsed.data.terminalId ?? null,
             tool: parsed.data.tool,
             input: parsed.data.input,
@@ -216,7 +222,7 @@ export class HostApiAdapter {
         if (parsed.success) {
           this.stateMachine.applyToolHook('after', {
             agent: parsed.data.agent,
-            workspaceId: this.resolveWorkspaceId(parsed.data.workspaceId),
+            workspaceId: this.resolveAuthoritativeWorkspaceId(parsed.data.workspaceId),
             terminalId: parsed.data.terminalId ?? null,
             tool: parsed.data.tool,
             input: parsed.data.input,

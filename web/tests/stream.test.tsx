@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TopToolbar } from '../src/components/TopToolbar';
 import { buildLocalDemoSnapshot } from '../src/demo/local-demo';
-import { useFleetStream } from '../src/hooks/useFleetStream';
+import { useFleetStream, type UseFleetStreamResult } from '../src/hooks/useFleetStream';
 import type { CollabSnapshot } from '../src/types';
 
 class MockWebSocket {
@@ -69,8 +69,11 @@ function makeSnapshot(version: number, bootId = 'boot-A', mode: CollabSnapshot['
   };
 }
 
+let latestStream: UseFleetStreamResult | null = null;
+
 function StreamHarness() {
   const stream = useFleetStream();
+  latestStream = stream;
   return (
     <div>
       <span data-testid="conn">{stream.connection}</span>
@@ -86,6 +89,7 @@ describe('useFleetStream — WS/HTTP 竞态、断连退避、SSE 回退与运行
   const origFetch = globalThis.fetch;
 
   beforeEach(() => {
+    latestStream = null;
     MockWebSocket.instances = [];
     MockEventSource.instances = [];
     vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
@@ -94,6 +98,8 @@ describe('useFleetStream — WS/HTTP 竞态、断连退避、SSE 回退与运行
   });
 
   afterEach(() => {
+    latestStream = null;
+    document.querySelectorAll('meta[name="fleetcanvas-token"]').forEach((el) => el.remove());
     vi.useRealTimers();
     vi.stubGlobal('WebSocket', origWs);
     vi.stubGlobal('EventSource', origEs);
@@ -225,5 +231,203 @@ describe('useFleetStream — WS/HTTP 竞态、断连退避、SSE 回退与运行
     await waitFor(() => {
       expect(screen.getByText('桥接已连 · Orca 未就绪 (WS)')).toBeInTheDocument();
     });
+  });
+
+  it('回归 1: Bridge 重启（bootId 变化）后忽略旧页面 meta 授权，强制重新拉取 /api/session 且终端跳转成功', async () => {
+    const staleMeta = document.createElement('meta');
+    staleMeta.setAttribute('name', 'fleetcanvas-token');
+    staleMeta.setAttribute('content', 'tok-boot-A-stale');
+    document.head.appendChild(staleMeta);
+
+    let sessionFetchCount = 0;
+    const focusTokensUsed: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/session')) {
+          sessionFetchCount += 1;
+          return { ok: true, status: 200, json: async () => ({ ok: true, token: 'tok-boot-B-fresh' }) };
+        }
+        if (url.endsWith('/api/snapshot')) {
+          return { ok: true, status: 200, json: async () => makeSnapshot(10, 'boot-A') };
+        }
+        if (url.endsWith('/api/focus')) {
+          const headers = (init?.headers ?? {}) as Record<string, string>;
+          const tok = headers['X-FleetCanvas-Token'] ?? '';
+          focusTokensUsed.push(tok);
+          if (tok === 'tok-boot-B-fresh') {
+            return { ok: true, status: 200, json: async () => ({ focused: true, via: 'terminal.focus' }) };
+          }
+          return { ok: false, status: 401, json: async () => ({ ok: false, error: '无效会话令牌' }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      })
+    );
+
+    render(<StreamHarness />);
+
+    // Initial boot-A snapshot uses embedded meta token without unnecessary /api/session fetch
+    act(() => {
+      MockWebSocket.instances[0]?.onopen?.();
+      MockWebSocket.instances[0]?.onmessage?.({
+        data: JSON.stringify({ type: 'snapshot', payload: makeSnapshot(12, 'boot-A') })
+      });
+    });
+    expect(screen.getByTestId('boot').textContent).toBe('boot-A');
+    expect(sessionFetchCount).toBe(0);
+
+    // Bridge restarts with boot-B -> MUST ignore stale <meta> and re-fetch /api/session!
+    await act(async () => {
+      MockWebSocket.instances[0]?.onmessage?.({
+        data: JSON.stringify({ type: 'snapshot', payload: makeSnapshot(1, 'boot-B') })
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('boot').textContent).toBe('boot-B');
+    expect(screen.getByTestId('ver').textContent).toBe('1');
+    expect(sessionFetchCount).toBe(1);
+
+    // Focus request after restart MUST use freshly fetched token and succeed without page reload
+    const result = await latestStream!.focusTarget('wt-1', 'term-1');
+    expect(result).toEqual({ focused: true, via: 'terminal.focus' });
+    expect(focusTokensUsed).toEqual(['tok-boot-B-fresh']);
+  });
+
+  it('回归 1 (401 自愈): HTTP 401 时清除旧授权、重新请求 /api/session 并自动重试一次', async () => {
+    const staleMeta = document.createElement('meta');
+    staleMeta.setAttribute('name', 'fleetcanvas-token');
+    staleMeta.setAttribute('content', 'tok-expired');
+    document.head.appendChild(staleMeta);
+
+    let activeServerToken = 'tok-rotated';
+    let sessionFetchCount = 0;
+    const focusTokensUsed: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/session')) {
+          sessionFetchCount += 1;
+          return { ok: true, status: 200, json: async () => ({ ok: true, token: activeServerToken }) };
+        }
+        if (url.endsWith('/api/snapshot')) {
+          return { ok: false, status: 503, json: async () => ({}) };
+        }
+        if (url.endsWith('/api/focus')) {
+          const headers = (init?.headers ?? {}) as Record<string, string>;
+          const tok = headers['X-FleetCanvas-Token'] ?? '';
+          focusTokensUsed.push(tok);
+          if (tok === activeServerToken) {
+            return { ok: true, status: 200, json: async () => ({ focused: true, via: 'workspace.open' }) };
+          }
+          return { ok: false, status: 401, json: async () => ({ ok: false, error: '令牌已失效' }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      })
+    );
+
+    render(<StreamHarness />);
+
+    // First focus uses stale meta token -> 401 -> refreshes /api/session -> retries once and succeeds!
+    const firstResult = await latestStream!.focusTarget('wt-1', 'term-1');
+    expect(firstResult).toEqual({ focused: true, via: 'workspace.open' });
+    expect(sessionFetchCount).toBe(1);
+    expect(focusTokensUsed).toEqual(['tok-expired', 'tok-rotated']);
+
+    // Second focus reuses refreshed token directly without hitting 401 or re-fetching /api/session
+    const secondResult = await latestStream!.focusTarget('wt-1', 'term-2');
+    expect(secondResult).toEqual({ focused: true, via: 'workspace.open' });
+    expect(sessionFetchCount).toBe(1);
+    expect(focusTokensUsed).toEqual(['tok-expired', 'tok-rotated', 'tok-rotated']);
+
+    // If 401 persists even after refresh, stop cleanly after a single retry (no infinite loop)
+    activeServerToken = 'tok-mismatch';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/session')) {
+          sessionFetchCount += 1;
+          return { ok: true, status: 200, json: async () => ({ ok: true, token: 'tok-still-bad' }) };
+        }
+        if (url.endsWith('/api/focus')) {
+          return { ok: false, status: 401, json: async () => ({ ok: false, error: '始终拒绝' }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      })
+    );
+    const failedResult = await latestStream!.focusTarget('wt-1', 'term-3');
+    expect(failedResult.focused).toBe(false);
+    expect(sessionFetchCount).toBe(2);
+  });
+
+  it('回归 4: 跨服务重启时迟到旧 HTTP 快照（旧实例 v42）不得覆盖新实例 WS 快照（v1）', async () => {
+    let resolveLateOldHttp!: (snap: CollabSnapshot) => void;
+    const lateOldHttpPromise = new Promise<CollabSnapshot>((resolve) => {
+      resolveLateOldHttp = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/session')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, token: 'tok-B' }) };
+        }
+        if (url.endsWith('/api/snapshot')) {
+          const snap = await lateOldHttpPromise;
+          return { ok: true, status: 200, json: async () => snap };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      })
+    );
+
+    render(<StreamHarness />);
+
+    // New Bridge instance (boot-B, v1) delivers WS snapshot FIRST while old HTTP (boot-A, v42) is still in flight
+    act(() => {
+      MockWebSocket.instances[0]?.onopen?.();
+      MockWebSocket.instances[0]?.onmessage?.({
+        data: JSON.stringify({ type: 'snapshot', payload: makeSnapshot(1, 'boot-B') })
+      });
+    });
+    expect(screen.getByTestId('boot').textContent).toBe('boot-B');
+    expect(screen.getByTestId('ver').textContent).toBe('1');
+
+    // Late HTTP snapshot from old Bridge instance (boot-A, v42 > v1) resolves AFTER WS -> MUST be rejected!
+    await act(async () => {
+      resolveLateOldHttp(makeSnapshot(42, 'boot-A'));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('boot').textContent).toBe('boot-B');
+    expect(screen.getByTestId('ver').textContent).toBe('1');
+
+    // Version comparison operates within boot-B baseline: v2 accepted, out-of-order v1 rejected
+    act(() => {
+      MockWebSocket.instances[0]?.onmessage?.({
+        data: JSON.stringify({ type: 'snapshot', payload: makeSnapshot(2, 'boot-B') })
+      });
+      MockWebSocket.instances[0]?.onmessage?.({
+        data: JSON.stringify({ type: 'snapshot', payload: makeSnapshot(1, 'boot-B') })
+      });
+    });
+    expect(screen.getByTestId('boot').textContent).toBe('boot-B');
+    expect(screen.getByTestId('ver').textContent).toBe('2');
+
+    // Restart to boot-C (v1) resets baseline -> superseded boot-B (v99) cannot overwrite boot-C (v1)
+    act(() => {
+      MockWebSocket.instances[0]?.onmessage?.({
+        data: JSON.stringify({ type: 'snapshot', payload: makeSnapshot(1, 'boot-C') })
+      });
+      MockWebSocket.instances[0]?.onmessage?.({
+        data: JSON.stringify({ type: 'snapshot', payload: makeSnapshot(99, 'boot-B') })
+      });
+    });
+    expect(screen.getByTestId('boot').textContent).toBe('boot-C');
+    expect(screen.getByTestId('ver').textContent).toBe('1');
   });
 });

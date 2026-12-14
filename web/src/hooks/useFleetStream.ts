@@ -77,6 +77,12 @@ export function useFleetStream(): UseFleetStreamResult {
   });
 
   const sessionTokenRef = useRef<string | null>(readEmbeddedSessionToken());
+  const embeddedTokenInvalidatedRef = useRef<boolean>(false);
+  const tokenEpochRef = useRef<number>(0);
+  const inFlightTokenFetchRef = useRef<{
+    epoch: number;
+    promise: Promise<string | null>;
+  } | null>(null);
 
   const [useLocalDemo, setUseLocalDemo] = useState<boolean>(staticOnly);
   const [demoPaused, setDemoPaused] = useState<boolean>(false);
@@ -88,34 +94,72 @@ export function useFleetStream(): UseFleetStreamResult {
     buildLocalDemoSnapshot(localDemoRef.current)
   );
 
-  const ensureSessionToken = useCallback(async (): Promise<string | null> => {
-    if (sessionTokenRef.current) return sessionTokenRef.current;
-    const embedded = readEmbeddedSessionToken();
-    if (embedded) {
-      sessionTokenRef.current = embedded;
-      return embedded;
-    }
-    try {
-      const origin = resolveBridgeOrigin();
-      const res = await fetch(`${origin}/api/session`, { cache: 'no-store' });
-      if (!res.ok) return null;
-      const body: unknown = await res.json();
-      if (
-        typeof body === 'object' &&
-        body !== null &&
-        typeof (body as Record<string, unknown>).token === 'string'
-      ) {
-        const tok = ((body as Record<string, unknown>).token as string).trim();
-        if (tok) {
-          sessionTokenRef.current = tok;
-          return tok;
+  const invalidateSessionToken = useCallback(() => {
+    tokenEpochRef.current += 1;
+    embeddedTokenInvalidatedRef.current = true;
+    sessionTokenRef.current = null;
+    inFlightTokenFetchRef.current = null;
+  }, []);
+
+  const ensureSessionToken = useCallback(
+    async (options?: { forceRefresh?: boolean }): Promise<string | null> => {
+      const forceRefresh = options?.forceRefresh === true;
+      if (forceRefresh) {
+        invalidateSessionToken();
+      } else {
+        if (sessionTokenRef.current) return sessionTokenRef.current;
+        if (!embeddedTokenInvalidatedRef.current) {
+          const embedded = readEmbeddedSessionToken();
+          if (embedded) {
+            sessionTokenRef.current = embedded;
+            return embedded;
+          }
+        }
+        if (
+          inFlightTokenFetchRef.current &&
+          inFlightTokenFetchRef.current.epoch === tokenEpochRef.current
+        ) {
+          return inFlightTokenFetchRef.current.promise;
         }
       }
-    } catch {
-      // Ignore network errors while bridge is unavailable
-    }
-    return null;
-  }, []);
+
+      const epoch = tokenEpochRef.current;
+      const promise = (async (): Promise<string | null> => {
+        try {
+          const origin = resolveBridgeOrigin();
+          const res = await fetch(`${origin}/api/session`, { cache: 'no-store' });
+          if (!res.ok) return null;
+          const body: unknown = await res.json();
+          if (
+            typeof body === 'object' &&
+            body !== null &&
+            typeof (body as Record<string, unknown>).token === 'string'
+          ) {
+            const tok = ((body as Record<string, unknown>).token as string).trim();
+            if (tok) {
+              if (tokenEpochRef.current === epoch) {
+                sessionTokenRef.current = tok;
+                return tok;
+              }
+              return sessionTokenRef.current;
+            }
+          }
+        } catch {
+          // Ignore network errors while bridge is unavailable
+        }
+        return null;
+      })();
+
+      const entry = { epoch, promise };
+      inFlightTokenFetchRef.current = entry;
+      return promise.finally(() => {
+        if (inFlightTokenFetchRef.current === entry) {
+          inFlightTokenFetchRef.current = null;
+        }
+      });
+    },
+    [invalidateSessionToken]
+  );
 
   // Local client-side 30s demo engine (pure static mode or offline fallback)
   useEffect(() => {
@@ -149,6 +193,7 @@ export function useFleetStream(): UseFleetStreamResult {
     let streamGeneration = 0;
     let lastAppliedVersion = -1;
     let lastBootId: string | null = null;
+    const supersededBootIds = new Set<string>();
     let hasReceivedLiveStreamSnapshot = false;
     const httpAbortController = new AbortController();
 
@@ -165,14 +210,33 @@ export function useFleetStream(): UseFleetStreamResult {
         return false;
       }
 
+      // A late initial HTTP hydration snapshot must never overwrite an active live stream
+      // (especially across a Bridge restart where old-instance v42 > new-instance v1).
+      if (source === 'http' && hasReceivedLiveStreamSnapshot) {
+        return false;
+      }
+
       if (candidate.bootId) {
+        if (supersededBootIds.has(candidate.bootId)) {
+          return false;
+        }
         if (lastBootId !== null && candidate.bootId !== lastBootId) {
-          // Bridge process restarted -> clear cached token and accept fresh version sequence
+          // Bridge process restarted -> retire old bootId, reset version baseline strictly for new bootId,
+          // permanently invalidate stale page meta token, and force-refresh session authorization.
+          supersededBootIds.add(lastBootId);
           lastBootId = candidate.bootId;
           lastAppliedVersion = -1;
-          sessionTokenRef.current = null;
+          void ensureSessionToken({ forceRefresh: true });
         } else if (lastBootId === null) {
           lastBootId = candidate.bootId;
+          lastAppliedVersion = -1;
+        }
+      } else if (lastBootId !== null) {
+        if (source === 'http') {
+          return false;
+        }
+        if (allowRestartReset && candidate.version < lastAppliedVersion) {
+          lastAppliedVersion = -1;
         }
       } else if (allowRestartReset && candidate.version < lastAppliedVersion) {
         // Legacy bridge without bootId restarted on a brand-new connection
@@ -180,9 +244,6 @@ export function useFleetStream(): UseFleetStreamResult {
       }
 
       if (source === 'http') {
-        if (hasReceivedLiveStreamSnapshot && candidate.version <= lastAppliedVersion) {
-          return false;
-        }
         if (candidate.version <= lastAppliedVersion) {
           return false;
         }
@@ -191,6 +252,7 @@ export function useFleetStream(): UseFleetStreamResult {
           return false;
         }
         hasReceivedLiveStreamSnapshot = true;
+        httpAbortController.abort();
       }
 
       lastAppliedVersion = candidate.version;
@@ -349,19 +411,39 @@ export function useFleetStream(): UseFleetStreamResult {
     };
   }, [useLocalDemo, ensureSessionToken]);
 
-  const postDemoControl = useCallback(
-    async (body: Record<string, unknown>) => {
+  const postAuthorizedJson = useCallback(
+    async (pathname: string, body: Record<string, unknown>): Promise<Response> => {
       const origin = resolveBridgeOrigin();
+      const send = async (token: string | null): Promise<Response> => {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (token) headers['X-FleetCanvas-Token'] = token;
+        return fetch(`${origin}${pathname}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body)
+        });
+      };
+
       const token = await ensureSessionToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers['X-FleetCanvas-Token'] = token;
-      await fetch(`${origin}/api/demo/control`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body)
-      }).catch(() => undefined);
+      const firstRes = await send(token);
+      if (firstRes.status !== 401) {
+        return firstRes;
+      }
+
+      const refreshedToken = await ensureSessionToken({ forceRefresh: true });
+      if (!refreshedToken) {
+        return firstRes;
+      }
+      return send(refreshedToken);
     },
     [ensureSessionToken]
+  );
+
+  const postDemoControl = useCallback(
+    async (body: Record<string, unknown>) => {
+      await postAuthorizedJson('/api/demo/control', body).catch(() => undefined);
+    },
+    [postAuthorizedJson]
   );
 
   const toggleDemoPause = useCallback(() => {
@@ -427,15 +509,7 @@ export function useFleetStream(): UseFleetStreamResult {
         };
       }
       try {
-        const origin = resolveBridgeOrigin();
-        const token = await ensureSessionToken();
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (token) headers['X-FleetCanvas-Token'] = token;
-        const res = await fetch(`${origin}/api/focus`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ workspaceId, terminalId })
-        });
+        const res = await postAuthorizedJson('/api/focus', { workspaceId, terminalId });
         if (!res.ok) {
           return { focused: false, via: 'none', reason: '本地桥接服务暂未响应跳转请求' };
         }
@@ -444,7 +518,7 @@ export function useFleetStream(): UseFleetStreamResult {
         return { focused: false, via: 'none', reason: '无法连接本地桥接服务' };
       }
     },
-    [useLocalDemo, ensureSessionToken]
+    [useLocalDemo, postAuthorizedJson]
   );
 
   const switchToLocalDemo = useCallback(() => {

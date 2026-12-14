@@ -3825,7 +3825,7 @@ var require_websocket_server = __commonJS({
 
 // src/worker.ts
 import { existsSync as existsSync3 } from "node:fs";
-import path4 from "node:path";
+import path5 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // ../node_modules/.pnpm/zod@3.25.76/node_modules/zod/v3/external.js
@@ -4306,8 +4306,8 @@ function getErrorMap() {
 
 // ../node_modules/.pnpm/zod@3.25.76/node_modules/zod/v3/helpers/parseUtil.js
 var makeIssue = (params) => {
-  const { data, path: path5, errorMaps, issueData } = params;
-  const fullPath = [...path5, ...issueData.path || []];
+  const { data, path: path6, errorMaps, issueData } = params;
+  const fullPath = [...path6, ...issueData.path || []];
   const fullIssue = {
     ...issueData,
     path: fullPath
@@ -4423,11 +4423,11 @@ var errorUtil;
 
 // ../node_modules/.pnpm/zod@3.25.76/node_modules/zod/v3/types.js
 var ParseInputLazyPath = class {
-  constructor(parent, value, path5, key) {
+  constructor(parent, value, path6, key) {
     this._cachedPath = [];
     this.parent = parent;
     this.data = value;
-    this._path = path5;
+    this._path = path6;
     this._key = key;
   }
   get path() {
@@ -8243,10 +8243,11 @@ function formatDefaultStateLabel(state) {
 
 // ../bridge/dist/state/collab-state-machine.js
 import { randomUUID } from "node:crypto";
+import path2 from "node:path";
 
 // ../bridge/dist/adapters/git-scan.js
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile);
@@ -8277,10 +8278,13 @@ function resolveCanonicalPath(targetPath) {
 function extractErrorDetails(error) {
   if (typeof error === "object" && error !== null) {
     const rec = error;
+    const code = typeof rec.code === "string" || typeof rec.code === "number" ? rec.code : void 0;
+    const exitCode = typeof rec.code === "number" ? rec.code : typeof rec.status === "number" ? rec.status : void 0;
     return {
       message: typeof rec.message === "string" ? rec.message : String(error),
       stderr: typeof rec.stderr === "string" ? rec.stderr : "",
-      code: typeof rec.code === "string" || typeof rec.code === "number" ? rec.code : void 0,
+      code,
+      exitCode,
       killed: rec.killed === true,
       signal: typeof rec.signal === "string" ? rec.signal : null
     };
@@ -8289,18 +8293,56 @@ function extractErrorDetails(error) {
     message: String(error),
     stderr: "",
     code: void 0,
+    exitCode: void 0,
     killed: false,
     signal: null
   };
 }
-function isConfirmedNotGitRepoError(error) {
+function checkGitEntryAtDir(dir) {
+  try {
+    lstatSync(path.join(dir, ".git"));
+    return "present";
+  } catch (error) {
+    const code = error?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return "absent";
+    }
+    return "inaccessible";
+  }
+}
+function inspectGitMetadataPresence(workspacePath) {
+  const rawResolved = path.resolve(workspacePath);
+  const rawCheck = checkGitEntryAtDir(rawResolved);
+  if (rawCheck !== "absent") {
+    return rawCheck;
+  }
+  let current = resolveCanonicalPath(workspacePath);
+  while (true) {
+    const check = checkGitEntryAtDir(current);
+    if (check !== "absent") {
+      return check;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return "absent";
+    }
+    current = parent;
+  }
+}
+function isConfirmedNotGitRepoError(error, workspacePath) {
   const details = extractErrorDetails(error);
-  if (details.killed || details.signal !== null || details.code === "ETIMEDOUT" || details.code === "ENOENT" || /timed?\s*out/i.test(details.message)) {
+  if (details.killed || details.signal !== null || details.code === "ETIMEDOUT" || details.code === "ENOENT" || details.code === "EACCES" || details.code === "EPERM" || /timed?\s*out/i.test(details.message)) {
     return false;
   }
-  const combined = `${details.stderr}
-${details.message}`;
-  return /not a git repository/i.test(combined);
+  if (details.exitCode !== 128) {
+    return false;
+  }
+  const stderrOrMessage = details.stderr.trim() || details.message;
+  const isGenericNotRepoDiscovery = /not a git repository\s*\(or any (?:of the parent directories|parent up to mount point)\b/i.test(stderrOrMessage);
+  if (!isGenericNotRepoDiscovery) {
+    return false;
+  }
+  return inspectGitMetadataPresence(workspacePath) === "absent";
 }
 function parseGitStatusPorcelain(output) {
   const changes = [];
@@ -8459,7 +8501,7 @@ async function scanWorkspaceGit(workspaceId, workspacePath, options) {
     const commonDirResult = await runner(["rev-parse", "--git-common-dir"], workspacePath, timeoutMs);
     commonDirRaw = commonDirResult.stdout.trim();
   } catch (error) {
-    if (isConfirmedNotGitRepoError(error)) {
+    if (isConfirmedNotGitRepoError(error, workspacePath)) {
       return {
         workspaceId,
         workspacePath,
@@ -8474,6 +8516,8 @@ async function scanWorkspaceGit(workspaceId, workspacePath, options) {
       };
     }
     const details = extractErrorDetails(error);
+    const metadataPresence = inspectGitMetadataPresence(workspacePath);
+    const errorMessage = details.killed || details.code === "ETIMEDOUT" || /timed?\s*out/i.test(details.message) ? "Git \u4ED3\u5E93\u63A2\u6D4B\u8D85\u65F6" : metadataPresence !== "absent" ? `Git \u5143\u6570\u636E\u635F\u574F\u6216\u6682\u4E0D\u53EF\u7528\uFF1A${details.stderr.trim() || details.message}` : details.stderr.trim() || details.message;
     return {
       workspaceId,
       workspacePath,
@@ -8485,7 +8529,7 @@ async function scanWorkspaceGit(workspaceId, workspacePath, options) {
       dirtyFiles: [],
       modules: [],
       scannedAt,
-      error: details.killed || details.code === "ETIMEDOUT" ? "Git \u4ED3\u5E93\u63A2\u6D4B\u8D85\u65F6" : details.message
+      error: errorMessage
     };
   }
   const resolvedCommonDir = commonDirRaw ? path.resolve(workspacePath, commonDirRaw) : path.resolve(workspacePath);
@@ -8757,6 +8801,51 @@ var GitScanAdapter = class {
 };
 
 // ../bridge/dist/state/collab-state-machine.js
+function normalizePathForPrefixMatch(rawPath) {
+  const trimmed = rawPath.trim().replace(/\\/g, "/");
+  if (!trimmed)
+    return "";
+  const normalized = path2.posix.normalize(trimmed);
+  if (normalized === "/")
+    return "/";
+  return normalized.replace(/\/+$/, "");
+}
+function extractRawFilePathFromToolInput(rawInput) {
+  if (!rawInput)
+    return null;
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (!trimmed)
+      return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      return extractRawFilePathFromToolInput(parsed);
+    } catch {
+      return trimmed;
+    }
+  }
+  if (typeof rawInput === "object") {
+    const record = rawInput;
+    const candidateKeys = [
+      "file_path",
+      "filePath",
+      "path",
+      "Path",
+      "target_file",
+      "TargetFile",
+      "file",
+      "filename",
+      "filepath"
+    ];
+    for (const key of candidateKeys) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim()) {
+        return value.trim();
+      }
+    }
+  }
+  return null;
+}
 var CollabStateMachine = class {
   mode;
   bootId;
@@ -8773,6 +8862,7 @@ var CollabStateMachine = class {
   projects = /* @__PURE__ */ new Map();
   workspaces = /* @__PURE__ */ new Map();
   workspaceAliases = /* @__PURE__ */ new Map();
+  authoritativeWorkspaceAgents = /* @__PURE__ */ new Set();
   agents = /* @__PURE__ */ new Map();
   cursors = /* @__PURE__ */ new Map();
   lastRealtimeSeqByAgent = /* @__PURE__ */ new Map();
@@ -8814,38 +8904,66 @@ var CollabStateMachine = class {
   }
   /**
    * Maps a raw Orca workspace/worktree ID to its canonical `workspace.list` ID (e.g. `identity:...`).
+   * Authoritative mappings (default) always supersede prior inferred or stale aliases;
+   * inferred mappings never overwrite an existing valid authoritative alias.
    */
-  registerWorkspaceAlias(rawWorkspaceId, canonicalWorkspaceId) {
+  registerWorkspaceAlias(rawWorkspaceId, canonicalWorkspaceId, options) {
     const raw = rawWorkspaceId.trim();
     const canonical = canonicalWorkspaceId.trim();
     if (!raw || !canonical || raw === canonical)
       return;
-    this.workspaceAliases.set(raw, canonical);
+    const authoritative = options?.authoritative ?? true;
+    const existing = this.workspaceAliases.get(raw);
+    if (!authoritative && existing?.authoritative && this.workspaces.has(existing.canonicalId)) {
+      return;
+    }
+    this.workspaceAliases.set(raw, { canonicalId: canonical, authoritative });
+  }
+  getAuthoritativeWorkspaceAlias(rawId) {
+    const entry = this.workspaceAliases.get(rawId);
+    if (entry && entry.authoritative && this.workspaces.has(entry.canonicalId)) {
+      return entry.canonicalId;
+    }
+    return null;
+  }
+  getInferredWorkspaceAlias(rawId) {
+    const entry = this.workspaceAliases.get(rawId);
+    if (entry && !entry.authoritative && this.workspaces.has(entry.canonicalId)) {
+      return entry.canonicalId;
+    }
+    return null;
   }
   resolveWorkspaceId(rawId, fallbackKnownId) {
     if (rawId) {
       if (this.workspaces.has(rawId))
         return rawId;
-      const mapped = this.workspaceAliases.get(rawId);
-      if (mapped && this.workspaces.has(mapped))
-        return mapped;
+      const entry = this.workspaceAliases.get(rawId);
+      if (entry && entry.authoritative && this.workspaces.has(entry.canonicalId)) {
+        return entry.canonicalId;
+      }
       if (fallbackKnownId && this.workspaces.has(fallbackKnownId)) {
         return fallbackKnownId;
       }
-      return mapped ?? rawId;
+      if (entry && this.workspaces.has(entry.canonicalId)) {
+        return entry.canonicalId;
+      }
+      return entry?.canonicalId ?? rawId;
     }
     return fallbackKnownId ?? null;
   }
   findWorkspaceByFilePath(rawInput) {
-    const candidatePath = extractFilePathFromToolInput(rawInput);
-    if (!candidatePath)
+    const rawFilePath = extractRawFilePathFromToolInput(rawInput);
+    if (!rawFilePath)
       return void 0;
-    const normalizedInput = typeof rawInput === "object" && rawInput !== null ? (["file_path", "filePath", "path", "target_file"].map((k) => rawInput[k]).find((v) => typeof v === "string") ?? "").replace(/\\/g, "/") : "";
+    const normalizedInput = normalizePathForPrefixMatch(rawFilePath);
     if (!normalizedInput)
       return void 0;
-    for (const ws of this.workspaces.values()) {
-      const wsRoot = ws.path.replace(/\\/g, "/").replace(/\/+$/, "");
-      if (wsRoot && (normalizedInput === wsRoot || normalizedInput.startsWith(`${wsRoot}/`))) {
+    const sortedWorkspaces = Array.from(this.workspaces.values()).map((ws) => ({
+      ws,
+      root: normalizePathForPrefixMatch(ws.path)
+    })).filter((entry) => entry.root.length > 0).sort((a, b) => b.root.length - a.root.length);
+    for (const { ws, root } of sortedWorkspaces) {
+      if (normalizedInput === root || (root === "/" ? normalizedInput.startsWith("/") : normalizedInput.startsWith(`${root}/`))) {
         return ws;
       }
     }
@@ -8907,6 +9025,10 @@ var CollabStateMachine = class {
       const prevNewAt = this.lastStatusReceivedAtByAgent.get(newId) ?? 0;
       this.lastStatusReceivedAtByAgent.set(newId, Math.max(prevNewAt, oldStatusAt));
     }
+    if (this.authoritativeWorkspaceAgents.has(oldId)) {
+      this.authoritativeWorkspaceAgents.delete(oldId);
+      this.authoritativeWorkspaceAgents.add(newId);
+    }
   }
   pruneDisconnectedAgents(now) {
     let removed = false;
@@ -8920,6 +9042,7 @@ var CollabStateMachine = class {
         this.gateReasons.delete(agent.id);
         this.lastRealtimeSeqByAgent.delete(agent.id);
         this.lastStatusReceivedAtByAgent.delete(agent.id);
+        this.authoritativeWorkspaceAgents.delete(agent.id);
         removed = true;
       } else {
         disconnected.push(agent);
@@ -8937,6 +9060,7 @@ var CollabStateMachine = class {
         this.gateReasons.delete(victim.id);
         this.lastRealtimeSeqByAgent.delete(victim.id);
         this.lastStatusReceivedAtByAgent.delete(victim.id);
+        this.authoritativeWorkspaceAgents.delete(victim.id);
         removed = true;
       }
     }
@@ -8994,6 +9118,7 @@ var CollabStateMachine = class {
     this.projects.clear();
     this.workspaces.clear();
     this.workspaceAliases.clear();
+    this.authoritativeWorkspaceAgents.clear();
     this.agents.clear();
     this.cursors.clear();
     this.lastRealtimeSeqByAgent.clear();
@@ -9022,7 +9147,7 @@ var CollabStateMachine = class {
         ...ws,
         repoKey: ws.repoKey ?? (samePath ? prev.repoKey : null),
         worktreeKey: ws.worktreeKey ?? (samePath ? prev.worktreeKey ?? null : null),
-        isGitRepo: ws.isGitRepo ?? (samePath ? prev.isGitRepo : false),
+        isGitRepo: ws.isGitRepo || (samePath ? prev.isGitRepo : false),
         dirtyFiles: ws.dirtyFiles.length > 0 ? ws.dirtyFiles : samePath ? prev.dirtyFiles : [],
         modules: ws.modules.length > 0 ? ws.modules : samePath ? prev.modules : [],
         testStatus: ws.testStatus !== "unknown" ? ws.testStatus : samePath ? prev.testStatus : "unknown",
@@ -9031,8 +9156,8 @@ var CollabStateMachine = class {
       });
     }
     this.workspaces = nextWorkspaces;
-    for (const [rawId, canonicalId] of this.workspaceAliases.entries()) {
-      if (!this.workspaces.has(canonicalId)) {
+    for (const [rawId, entry] of this.workspaceAliases.entries()) {
+      if (!this.workspaces.has(entry.canonicalId)) {
         this.workspaceAliases.delete(rawId);
       }
     }
@@ -9100,6 +9225,9 @@ var CollabStateMachine = class {
         testStatus: agent.testStatus !== "unknown" ? agent.testStatus : prev?.testStatus ?? "unknown"
       };
       this.agents.set(agent.id, merged);
+      if (merged.workspaceId && this.workspaces.has(merged.workspaceId)) {
+        this.authoritativeWorkspaceAgents.add(agent.id);
+      }
       if (!prev) {
         this.pushActivity("agent", `${merged.name} \u5DF2\u4E0A\u7EBF\uFF08${merged.modelBadge}\uFF09`, now, {
           agentId: merged.id,
@@ -9212,10 +9340,16 @@ var CollabStateMachine = class {
     }
     const kind = event.agentKind ?? prev?.agentKind ?? "agent";
     const name = event.name ?? prev?.name ?? `${formatModelBadge(kind)} \u540C\u4E8B`;
+    const directOrAuthEventWs = event.workspaceId && this.workspaces.has(event.workspaceId) ? event.workspaceId : event.workspaceId ? this.getAuthoritativeWorkspaceAlias(event.workspaceId) : null;
     const workspaceId = this.resolveWorkspaceId(event.workspaceId, prev?.workspaceId ?? null);
     const ws = workspaceId ? this.workspaces.get(workspaceId) : void 0;
-    if (event.workspaceId && prev?.workspaceId && this.workspaces.has(prev.workspaceId) && !this.workspaces.has(event.workspaceId)) {
-      this.registerWorkspaceAlias(event.workspaceId, prev.workspaceId);
+    if (event.workspaceId && prev?.workspaceId && this.workspaces.has(prev.workspaceId) && !this.workspaces.has(event.workspaceId) && !this.getAuthoritativeWorkspaceAlias(event.workspaceId)) {
+      this.registerWorkspaceAlias(event.workspaceId, prev.workspaceId, {
+        authoritative: this.authoritativeWorkspaceAgents.has(resolvedId)
+      });
+    }
+    if (directOrAuthEventWs) {
+      this.authoritativeWorkspaceAgents.add(resolvedId);
     }
     const next = {
       id: resolvedId,
@@ -9272,45 +9406,51 @@ var CollabStateMachine = class {
    * Preserves canonical `workspace.list` IDs even when tool hooks deliver raw worktree IDs.
    */
   applyToolHook(phase, event, now = Date.now()) {
-    const resolvedEventWs = this.resolveWorkspaceId(event.workspaceId);
+    const directEventWs = event.workspaceId && this.workspaces.has(event.workspaceId) ? event.workspaceId : null;
+    const authAliasEventWs = !directEventWs && event.workspaceId ? this.getAuthoritativeWorkspaceAlias(event.workspaceId) : null;
+    const authoritativeEventWs = directEventWs ?? authAliasEventWs;
+    const pathMatchedWs = this.findWorkspaceByFilePath(event.input);
+    const inferredAliasEventWs = !authoritativeEventWs && event.workspaceId ? this.getInferredWorkspaceAlias(event.workspaceId) : null;
     let matchedAgent = this.findExistingAgent({
       id: event.agentId,
       terminalId: event.terminalId
     });
-    if (!matchedAgent && resolvedEventWs) {
+    const lookupWsId = authoritativeEventWs ?? pathMatchedWs?.id ?? inferredAliasEventWs;
+    if (!matchedAgent && lookupWsId) {
       for (const a of this.agents.values()) {
-        if (a.workspaceId === resolvedEventWs && a.agentKind.toLowerCase() === event.agent.toLowerCase()) {
+        if (a.workspaceId === lookupWsId && a.agentKind.toLowerCase() === event.agent.toLowerCase() && (!event.terminalId || !a.terminalId || a.terminalId === event.terminalId)) {
           matchedAgent = a;
           break;
         }
       }
     }
+    const matchedAgentWs = matchedAgent?.workspaceId && this.workspaces.has(matchedAgent.workspaceId) ? matchedAgent.workspaceId : null;
+    const matchedAgentWsIsAuthoritative = matchedAgent !== void 0 && matchedAgentWs !== null && this.authoritativeWorkspaceAgents.has(matchedAgent.id);
     let workspaceId = null;
-    if (matchedAgent?.workspaceId && this.workspaces.has(matchedAgent.workspaceId)) {
-      if (event.workspaceId && this.workspaces.has(event.workspaceId)) {
-        workspaceId = event.workspaceId;
-      } else if (resolvedEventWs && this.workspaces.has(resolvedEventWs)) {
-        workspaceId = resolvedEventWs;
-      } else {
-        if (event.workspaceId) {
-          this.registerWorkspaceAlias(event.workspaceId, matchedAgent.workspaceId);
-        }
-        workspaceId = matchedAgent.workspaceId;
+    if (authoritativeEventWs) {
+      workspaceId = authoritativeEventWs;
+    } else if (matchedAgentWsIsAuthoritative && matchedAgentWs) {
+      if (event.workspaceId) {
+        this.registerWorkspaceAlias(event.workspaceId, matchedAgentWs, { authoritative: true });
       }
-    } else if (resolvedEventWs && this.workspaces.has(resolvedEventWs)) {
-      workspaceId = resolvedEventWs;
+      workspaceId = matchedAgentWs;
+    } else if (pathMatchedWs) {
+      if (event.workspaceId) {
+        this.registerWorkspaceAlias(event.workspaceId, pathMatchedWs.id, { authoritative: false });
+      }
+      workspaceId = pathMatchedWs.id;
+    } else if (matchedAgentWs) {
+      if (event.workspaceId) {
+        this.registerWorkspaceAlias(event.workspaceId, matchedAgentWs, { authoritative: false });
+      }
+      workspaceId = matchedAgentWs;
     } else {
-      const pathMatchedWs = this.findWorkspaceByFilePath(event.input);
-      if (pathMatchedWs) {
-        if (event.workspaceId) {
-          this.registerWorkspaceAlias(event.workspaceId, pathMatchedWs.id);
-        }
-        workspaceId = pathMatchedWs.id;
-      } else {
-        workspaceId = matchedAgent?.workspaceId ?? resolvedEventWs ?? null;
-      }
+      workspaceId = inferredAliasEventWs ?? matchedAgent?.workspaceId ?? event.workspaceId ?? null;
     }
     const agentId = matchedAgent?.id ?? event.agentId ?? event.terminalId ?? `${workspaceId ?? "global"}:${event.agent}`;
+    if (authoritativeEventWs) {
+      this.authoritativeWorkspaceAgents.add(agentId);
+    }
     const ws = workspaceId ? this.workspaces.get(workspaceId) : void 0;
     if (!matchedAgent) {
       const displayName = `${formatModelBadge(event.agent)} \u540C\u4E8B`;
@@ -9756,7 +9896,7 @@ import { promisify as promisify2 } from "node:util";
 var execFileAsync2 = promisify2(execFile2);
 
 // ../bridge/dist/adapters/host-api.js
-import path2 from "node:path";
+import path3 from "node:path";
 function asRecord(value) {
   return typeof value === "object" && value !== null ? value : null;
 }
@@ -9782,6 +9922,11 @@ var HostApiAdapter = class {
       return;
     this.workspaceAliases.set(raw, canonical);
     this.stateMachine.registerWorkspaceAlias(raw, canonical);
+  }
+  resolveAuthoritativeWorkspaceId(rawId) {
+    if (!rawId)
+      return null;
+    return this.workspaceAliases.get(rawId) ?? rawId;
   }
   resolveWorkspaceId(rawId) {
     if (!rawId)
@@ -9850,7 +9995,7 @@ var HostApiAdapter = class {
       if (data.workspaceId && data.workspaceListId) {
         this.registerWorkspaceAlias(data.workspaceId, data.workspaceListId);
       }
-      const workspaceId = data.workspaceListId ?? this.resolveWorkspaceId(data.workspaceId);
+      const workspaceId = data.workspaceListId ?? this.resolveAuthoritativeWorkspaceId(data.workspaceId);
       const agentId = data.sessionId ?? data.terminalId ?? data.paneKey ?? `${workspaceId ?? "global"}:agent`;
       this.stateMachine.applyAgentStatusChanged({
         id: agentId,
@@ -9874,7 +10019,7 @@ var HostApiAdapter = class {
       if (parsed.success) {
         this.stateMachine.applyToolHook("before", {
           agent: parsed.data.agent,
-          workspaceId: this.resolveWorkspaceId(parsed.data.workspaceId),
+          workspaceId: this.resolveAuthoritativeWorkspaceId(parsed.data.workspaceId),
           terminalId: parsed.data.terminalId ?? null,
           tool: parsed.data.tool,
           input: parsed.data.input,
@@ -9890,7 +10035,7 @@ var HostApiAdapter = class {
       if (parsed.success) {
         this.stateMachine.applyToolHook("after", {
           agent: parsed.data.agent,
-          workspaceId: this.resolveWorkspaceId(parsed.data.workspaceId),
+          workspaceId: this.resolveAuthoritativeWorkspaceId(parsed.data.workspaceId),
           terminalId: parsed.data.terminalId ?? null,
           tool: parsed.data.tool,
           input: parsed.data.input,
@@ -9928,7 +10073,7 @@ var HostApiAdapter = class {
             const p = parsedProject.data;
             const proj = {
               id: p.id,
-              name: p.name?.trim() || (p.path ? path2.basename(p.path) : p.id),
+              name: p.name?.trim() || (p.path ? path3.basename(p.path) : p.id),
               path: p.path ?? "",
               hostId: p.hostId ?? "local",
               kind: p.kind ?? "git"
@@ -9993,8 +10138,8 @@ var HostApiAdapter = class {
           if (!proj) {
             proj = {
               id: projId,
-              name: w.project?.trim() || (w.path ? path2.basename(path2.dirname(w.path)) : "\u5DE5\u4F5C\u7A7A\u95F4"),
-              path: w.path ? path2.dirname(w.path) : "",
+              name: w.project?.trim() || (w.path ? path3.basename(path3.dirname(w.path)) : "\u5DE5\u4F5C\u7A7A\u95F4"),
+              path: w.path ? path3.dirname(w.path) : "",
               hostId: w.hostId ?? "local",
               kind: w.kind === "folder" ? "folder" : "git"
             };
@@ -10005,7 +10150,7 @@ var HostApiAdapter = class {
             id: w.id,
             projectId: proj.id,
             projectName: proj.name,
-            name: w.name?.trim() || w.branch?.trim() || path2.basename(w.path) || w.id,
+            name: w.name?.trim() || w.branch?.trim() || path3.basename(w.path) || w.id,
             path: w.path,
             branch: w.branch ?? null,
             kind: w.kind,
@@ -10173,7 +10318,7 @@ var HostApiAdapter = class {
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync as existsSync2, readFileSync, statSync } from "node:fs";
 import http from "node:http";
-import path3 from "node:path";
+import path4 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // ../node_modules/.pnpm/ws@8.23.2/node_modules/ws/wrapper.mjs
@@ -10226,19 +10371,19 @@ function formatHostForUrl(host) {
 }
 function resolveDefaultWebDist(baseUrl = import.meta.url) {
   try {
-    const currentDir = path3.dirname(fileURLToPath(baseUrl));
+    const currentDir = path4.dirname(fileURLToPath(baseUrl));
     const candidates = [
       // Published npm package (`bridge/dist/web`) or colocated web bundle
-      path3.resolve(currentDir, "web"),
+      path4.resolve(currentDir, "web"),
       // Self-contained Orca plugin bundle (`release/orca-plugin/dist/worker.mjs` -> `../web`)
-      path3.resolve(currentDir, "../web"),
+      path4.resolve(currentDir, "../web"),
       // Monorepo compiled bridge (`bridge/dist/server.js` -> `web/dist`)
-      path3.resolve(currentDir, "../../web/dist"),
+      path4.resolve(currentDir, "../../web/dist"),
       // Monorepo source (`bridge/src/server.ts` -> `web/dist`)
-      path3.resolve(currentDir, "../../../web/dist")
+      path4.resolve(currentDir, "../../../web/dist")
     ];
     for (const dir of candidates) {
-      if (existsSync2(path3.join(dir, "index.html"))) {
+      if (existsSync2(path4.join(dir, "index.html"))) {
         return dir;
       }
     }
@@ -10639,16 +10784,16 @@ var FleetBridgeServer = class {
     if (decoded.includes("\0"))
       return "bad-request";
     const relative = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
-    const candidate = path3.resolve(this.staticDir, relative);
-    const rootWithSep = this.staticDir.endsWith(path3.sep) ? this.staticDir : `${this.staticDir}${path3.sep}`;
+    const candidate = path4.resolve(this.staticDir, relative);
+    const rootWithSep = this.staticDir.endsWith(path4.sep) ? this.staticDir : `${this.staticDir}${path4.sep}`;
     if (candidate !== this.staticDir && !candidate.startsWith(rootWithSep)) {
       return "not-found";
     }
     let target = candidate;
     try {
       if (!existsSync2(target) || statSync(target).isDirectory()) {
-        if (!path3.extname(relative)) {
-          target = path3.join(this.staticDir, "index.html");
+        if (!path4.extname(relative)) {
+          target = path4.join(this.staticDir, "index.html");
         } else {
           return "not-found";
         }
@@ -10656,7 +10801,7 @@ var FleetBridgeServer = class {
       if (!existsSync2(target) || !statSync(target).isFile()) {
         return "not-found";
       }
-      const ext = path3.extname(target).toLowerCase();
+      const ext = path4.extname(target).toLowerCase();
       res.statusCode = 200;
       res.setHeader("Content-Type", MIME_TYPES[ext] ?? "application/octet-stream");
       if (ext === ".html") {
@@ -10888,17 +11033,17 @@ var activeRuntime = null;
 var lifecycleGeneration = 0;
 function resolvePluginWebDist(baseUrl = import.meta.url) {
   try {
-    const currentDir = path4.dirname(fileURLToPath2(baseUrl));
+    const currentDir = path5.dirname(fileURLToPath2(baseUrl));
     const candidates = [
       // Self-contained Orca release package (`release/orca-plugin/dist/worker.mjs` -> `../web`)
-      path4.resolve(currentDir, "../web"),
+      path5.resolve(currentDir, "../web"),
       // Colocated web directory
-      path4.resolve(currentDir, "web"),
+      path5.resolve(currentDir, "web"),
       // Monorepo local development (`orca-plugin/dist/worker.mjs` or `orca-plugin/src/worker.ts` -> `../../web/dist`)
-      path4.resolve(currentDir, "../../web/dist")
+      path5.resolve(currentDir, "../../web/dist")
     ];
     for (const dir of candidates) {
-      if (existsSync3(path4.join(dir, "index.html"))) {
+      if (existsSync3(path5.join(dir, "index.html"))) {
         return dir;
       }
     }

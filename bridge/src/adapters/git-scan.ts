@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
@@ -67,6 +67,7 @@ function extractErrorDetails(error: unknown): {
   message: string;
   stderr: string;
   code: string | number | undefined;
+  exitCode: number | undefined;
   killed: boolean;
   signal: string | null;
 } {
@@ -75,14 +76,23 @@ function extractErrorDetails(error: unknown): {
       message?: unknown;
       stderr?: unknown;
       code?: unknown;
+      status?: unknown;
       killed?: unknown;
       signal?: unknown;
     };
+    const code =
+      typeof rec.code === 'string' || typeof rec.code === 'number' ? rec.code : undefined;
+    const exitCode =
+      typeof rec.code === 'number'
+        ? rec.code
+        : typeof rec.status === 'number'
+          ? rec.status
+          : undefined;
     return {
       message: typeof rec.message === 'string' ? rec.message : String(error),
       stderr: typeof rec.stderr === 'string' ? rec.stderr : '',
-      code:
-        typeof rec.code === 'string' || typeof rec.code === 'number' ? rec.code : undefined,
+      code,
+      exitCode,
       killed: rec.killed === true,
       signal: typeof rec.signal === 'string' ? rec.signal : null
     };
@@ -91,24 +101,74 @@ function extractErrorDetails(error: unknown): {
     message: String(error),
     stderr: '',
     code: undefined,
+    exitCode: undefined,
     killed: false,
     signal: null
   };
 }
 
-function isConfirmedNotGitRepoError(error: unknown): boolean {
+function checkGitEntryAtDir(dir: string): 'present' | 'absent' | 'inaccessible' {
+  try {
+    lstatSync(path.join(dir, '.git'));
+    return 'present';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return 'absent';
+    }
+    return 'inaccessible';
+  }
+}
+
+function inspectGitMetadataPresence(workspacePath: string): 'present' | 'absent' | 'inaccessible' {
+  const rawResolved = path.resolve(workspacePath);
+  const rawCheck = checkGitEntryAtDir(rawResolved);
+  if (rawCheck !== 'absent') {
+    return rawCheck;
+  }
+
+  let current = resolveCanonicalPath(workspacePath);
+  while (true) {
+    const check = checkGitEntryAtDir(current);
+    if (check !== 'absent') {
+      return check;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return 'absent';
+    }
+    current = parent;
+  }
+}
+
+function isConfirmedNotGitRepoError(error: unknown, workspacePath: string): boolean {
   const details = extractErrorDetails(error);
   if (
     details.killed ||
     details.signal !== null ||
     details.code === 'ETIMEDOUT' ||
     details.code === 'ENOENT' ||
+    details.code === 'EACCES' ||
+    details.code === 'EPERM' ||
     /timed?\s*out/i.test(details.message)
   ) {
     return false;
   }
-  const combined = `${details.stderr}\n${details.message}`;
-  return /not a git repository/i.test(combined);
+  if (details.exitCode !== 128) {
+    return false;
+  }
+  const stderrOrMessage = details.stderr.trim() || details.message;
+  const isGenericNotRepoDiscovery =
+    /not a git repository\s*\(or any (?:of the parent directories|parent up to mount point)\b/i.test(
+      stderrOrMessage
+    );
+  if (!isGenericNotRepoDiscovery) {
+    return false;
+  }
+  // Only confirm non-Git when `.git` is completely absent across the workspace and ancestor chain
+  // so corrupted `.git` dirs/files/symlinks (including folder workspaces pointing into Git repos)
+  // degrade safely and preserve previously detected conflicts.
+  return inspectGitMetadataPresence(workspacePath) === 'absent';
 }
 
 /**
@@ -304,7 +364,7 @@ export async function scanWorkspaceGit(
     const commonDirResult = await runner(['rev-parse', '--git-common-dir'], workspacePath, timeoutMs);
     commonDirRaw = commonDirResult.stdout.trim();
   } catch (error) {
-    if (isConfirmedNotGitRepoError(error)) {
+    if (isConfirmedNotGitRepoError(error, workspacePath)) {
       return {
         workspaceId,
         workspacePath,
@@ -319,6 +379,13 @@ export async function scanWorkspaceGit(
       };
     }
     const details = extractErrorDetails(error);
+    const metadataPresence = inspectGitMetadataPresence(workspacePath);
+    const errorMessage =
+      details.killed || details.code === 'ETIMEDOUT' || /timed?\s*out/i.test(details.message)
+        ? 'Git 仓库探测超时'
+        : metadataPresence !== 'absent'
+          ? `Git 元数据损坏或暂不可用：${details.stderr.trim() || details.message}`
+          : details.stderr.trim() || details.message;
     return {
       workspaceId,
       workspacePath,
@@ -330,7 +397,7 @@ export async function scanWorkspaceGit(
       dirtyFiles: [],
       modules: [],
       scannedAt,
-      error: details.killed || details.code === 'ETIMEDOUT' ? 'Git 仓库探测超时' : details.message
+      error: errorMessage
     };
   }
 

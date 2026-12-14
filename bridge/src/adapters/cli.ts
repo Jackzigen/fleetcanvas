@@ -2,9 +2,14 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  CliChildWorkViewSchema,
   CliGateListEnvelopeSchema,
+  CliGateRowSchema,
   CliStatusEnvelopeSchema,
+  CliSubagentLegacyRowSchema,
+  CliWorktreeAgentRowSchema,
   CliWorktreePsEnvelopeSchema,
+  CliWorktreePsRowSchema,
   deriveModulePath,
   extractFilePathFromToolInput,
   formatChineseToolAction,
@@ -13,6 +18,7 @@ import {
   makeAvatarLabel,
   pickAgentColor,
   type CursorState,
+  type DecisionGate,
   type PresenceRecord,
   type ProjectGroup,
   type WorkspaceNode
@@ -32,6 +38,9 @@ export interface CliPollPayload {
   agents: PresenceRecord[];
   cursors: CursorState[];
   gateNotesByAgent: Map<string, string>;
+  unboundGates: DecisionGate[];
+  envelopeValid: boolean;
+  partialErrors: string[];
 }
 
 export interface OrcaCliAdapterOptions {
@@ -63,23 +72,42 @@ function safeParseJson(raw: string): unknown | null {
 }
 
 /**
- * Parses `orca worktree ps --json` (or `orca worktree list --json`) leniently
- * with Zod `.passthrough()` so upstream field changes degrade instead of crashing.
+ * Parses `orca worktree ps --json` (or `orca worktree list --json`) row-by-row
+ * with Zod `.passthrough()` so one malformed agent or worktree row degrades locally
+ * without dropping healthy records, and reports partial validation errors explicitly.
  */
 export function parseOrcaWorktreePsPayload(rawJson: unknown, now = Date.now()): CliPollPayload {
-  const parsed = CliWorktreePsEnvelopeSchema.safeParse(rawJson);
-  const rows = parsed.success
-    ? parsed.data.result?.worktrees ?? parsed.data.worktrees ?? []
-    : [];
+  const parsedEnvelope = CliWorktreePsEnvelopeSchema.safeParse(rawJson);
+  const rawRows = parsedEnvelope.success
+    ? parsedEnvelope.data.result?.worktrees ?? parsedEnvelope.data.worktrees
+    : undefined;
+
+  if (!parsedEnvelope.success || !Array.isArray(rawRows)) {
+    return {
+      projects: [],
+      workspaces: [],
+      agents: [],
+      cursors: [],
+      gateNotesByAgent: new Map(),
+      unboundGates: [],
+      envelopeValid: false,
+      partialErrors: ['worktree ps 顶层结构校验失败']
+    };
+  }
 
   const projectMap = new Map<string, ProjectGroup>();
   const workspaces: WorkspaceNode[] = [];
   const agents: PresenceRecord[] = [];
   const cursors: CursorState[] = [];
+  const partialErrors: string[] = [];
 
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    if (!row) continue;
+  for (let i = 0; i < rawRows.length; i += 1) {
+    const parsedRow = CliWorktreePsRowSchema.safeParse(rawRows[i]);
+    if (!parsedRow.success) {
+      partialErrors.push(`第 ${i + 1} 条 worktree 记录校验失败，已跳过`);
+      continue;
+    }
+    const row = parsedRow.data;
 
     const workspaceId = row.worktreeId ?? row.id ?? `cli-ws-${i}`;
     const workspacePath = row.path ?? '';
@@ -124,15 +152,22 @@ export function parseOrcaWorktreePsPayload(rawJson: unknown, now = Date.now()): 
     });
 
     for (let j = 0; j < row.agents.length; j += 1) {
-      const a = row.agents[j];
-      if (!a) continue;
+      const parsedAgent = CliWorktreeAgentRowSchema.safeParse(row.agents[j]);
+      if (!parsedAgent.success) {
+        partialErrors.push(`工作区 ${workspaceId} 第 ${j + 1} 条 Agent 记录校验失败，已跳过`);
+        continue;
+      }
+      const a = parsedAgent.data;
 
       const agentId = a.orcaSessionId ?? a.paneKey ?? `${workspaceId}:agent:${j}`;
       const agentKind = a.agentType ?? 'agent';
       const displayName =
         a.displayName?.trim() ||
+        a.orchestration?.displayName?.trim() ||
         a.conversationName?.trim() ||
         `${formatModelBadge(agentKind)} #${j + 1}`;
+      const taskId = a.orchestration?.taskId ?? a.taskId ?? null;
+      const taskTitle = a.taskTitle ?? a.orchestration?.taskTitle ?? null;
 
       agents.push({
         id: agentId,
@@ -147,7 +182,8 @@ export function parseOrcaWorktreePsPayload(rawJson: unknown, now = Date.now()): 
         terminalId: a.address ?? null,
         paneKey: a.paneKey ?? null,
         parentAgentId: a.parentPaneKey ?? null,
-        taskTitle: a.taskTitle ?? null,
+        taskId,
+        taskTitle,
         stateStartedAt: a.stateStartedAt ?? now,
         lastSeenAt: a.updatedAt ?? now,
         testStatus: 'unknown'
@@ -159,8 +195,8 @@ export function parseOrcaWorktreePsPayload(rawJson: unknown, now = Date.now()): 
           ? formatDefaultStateLabel(a.state)
           : a.toolName || filePath
             ? formatChineseToolAction(a.toolName ?? null, filePath)
-            : a.taskTitle
-              ? `任务：${a.taskTitle}`
+            : taskTitle
+              ? `任务：${taskTitle}`
               : formatDefaultStateLabel(a.state);
 
       cursors.push({
@@ -174,11 +210,67 @@ export function parseOrcaWorktreePsPayload(rawJson: unknown, now = Date.now()): 
         updatedAt: a.updatedAt ?? now
       });
 
-      // Emit subagents if reported by Orca CLI
-      if (Array.isArray(a.subagents)) {
+      // Prefer Orca's canonical `children` view (including an explicit empty list) over legacy `subagents`
+      if (a.children !== undefined) {
+        for (let k = 0; k < a.children.length; k += 1) {
+          const parsedChild = CliChildWorkViewSchema.safeParse(a.children[k]);
+          if (!parsedChild.success) {
+            partialErrors.push(`Agent ${agentId} 第 ${k + 1} 条 children 记录校验失败，已跳过`);
+            continue;
+          }
+          const child = parsedChild.data;
+          const childId = child.id;
+          const childName =
+            child.name?.trim() ||
+            child.description?.trim().slice(0, 28) ||
+            `子代理 #${k + 1}`;
+          const childFilePath =
+            extractFilePathFromToolInput(child.operation?.input, workspacePath) ?? filePath;
+          const childTool = child.operation?.toolName ?? null;
+          const childState = child.membership === 'settled' && child.state === 'working'
+            ? 'done'
+            : child.state;
+
+          agents.push({
+            id: childId,
+            name: childName,
+            agentKind: child.agentType ?? 'subagent',
+            modelBadge: child.agentType ? formatModelBadge(child.agentType) : '子代理',
+            color: pickAgentColor(childId, 'subagent'),
+            avatarLabel: makeAvatarLabel(childName),
+            state: childState,
+            workspaceId,
+            projectId,
+            terminalId: a.address ?? null,
+            paneKey: a.paneKey ?? null,
+            parentAgentId: child.parentChildWorkId ?? agentId,
+            taskId: child.providerId ?? null,
+            taskTitle: child.description ?? null,
+            stateStartedAt: child.firstObservedAt ?? now,
+            lastSeenAt: child.observedAt ?? now,
+            testStatus: 'unknown'
+          });
+          cursors.push({
+            agentId: childId,
+            workspaceId,
+            modulePath: deriveModulePath(childFilePath),
+            filePath: childFilePath,
+            lineDelta: null,
+            actionLabel: childTool
+              ? formatChineseToolAction(childTool, childFilePath)
+              : formatDefaultStateLabel(childState),
+            toolName: childTool,
+            updatedAt: child.observedAt ?? now
+          });
+        }
+      } else if (Array.isArray(a.subagents)) {
         for (let k = 0; k < a.subagents.length; k += 1) {
-          const sub = a.subagents[k];
-          if (!sub) continue;
+          const parsedSub = CliSubagentLegacyRowSchema.safeParse(a.subagents[k]);
+          if (!parsedSub.success) {
+            partialErrors.push(`Agent ${agentId} 第 ${k + 1} 条 subagents 记录校验失败，已跳过`);
+            continue;
+          }
+          const sub = parsedSub.data;
           const subId = sub.id ?? `${agentId}:sub:${k}`;
           const subName = sub.name?.trim() || sub.title?.trim() || `子代理 #${k + 1}`;
           agents.push({
@@ -194,6 +286,7 @@ export function parseOrcaWorktreePsPayload(rawJson: unknown, now = Date.now()): 
             terminalId: a.address ?? null,
             paneKey: a.paneKey ?? null,
             parentAgentId: agentId,
+            taskId: null,
             taskTitle: sub.title ?? null,
             stateStartedAt: now,
             lastSeenAt: now,
@@ -221,7 +314,10 @@ export function parseOrcaWorktreePsPayload(rawJson: unknown, now = Date.now()): 
     workspaces,
     agents,
     cursors,
-    gateNotesByAgent: new Map()
+    gateNotesByAgent: new Map(),
+    unboundGates: [],
+    envelopeValid: true,
+    partialErrors
   };
 }
 
@@ -240,6 +336,7 @@ export class OrcaCliAdapter {
 
   private timer: NodeJS.Timeout | null = null;
   private inFlight = false;
+  private stopped = false;
   private wasUnavailable = false;
 
   constructor(options: OrcaCliAdapterOptions) {
@@ -253,7 +350,7 @@ export class OrcaCliAdapter {
   }
 
   async pollOnce(now = Date.now()): Promise<CliPollPayload | null> {
-    if (this.inFlight) return null;
+    if (this.inFlight || this.stopped) return null;
     this.inFlight = true;
 
     try {
@@ -261,6 +358,8 @@ export class OrcaCliAdapter {
       const statusResult = await this.runner(this.binary, ['status', '--json'], this.timeoutMs)
         .then((res) => ({ ok: true as const, raw: safeParseJson(res.stdout) }))
         .catch((err: unknown) => ({ ok: false as const, err }));
+
+      if (this.stopped) return null;
 
       if (!statusResult.ok) {
         const message =
@@ -298,6 +397,8 @@ export class OrcaCliAdapter {
         worktreeJson = safeParseJson(listRes.stdout);
       }
 
+      if (this.stopped) return null;
+
       if (worktreeJson === null) {
         this.wasUnavailable = true;
         this.onUnavailable?.('Orca CLI 返回了无法解析的 JSON，已安全降级', now);
@@ -305,8 +406,13 @@ export class OrcaCliAdapter {
       }
 
       const payload = parseOrcaWorktreePsPayload(worktreeJson, now);
+      if (!payload.envelopeValid) {
+        this.wasUnavailable = true;
+        this.onUnavailable?.('Orca CLI worktree ps 返回结构异常，已保留上次有效状态', now);
+        return null;
+      }
 
-      // 3. Optional orchestration gates enrichment (silently ignored when no Run is bound)
+      // 3. Optional orchestration gates enrichment (matches Orca `gate-handlers.ts`: { id, taskId, status, question, options })
       try {
         const gateRes = await this.runner(
           this.binary,
@@ -316,17 +422,80 @@ export class OrcaCliAdapter {
         const gateRaw = safeParseJson(gateRes.stdout);
         const parsedGates = CliGateListEnvelopeSchema.safeParse(gateRaw);
         if (parsedGates.success) {
-          const gates = parsedGates.data.result?.gates ?? parsedGates.data.gates ?? [];
-          for (const g of gates) {
-            const key = g.terminalId ?? g.workerId;
-            if (key && g.question && g.status !== 'resolved') {
-              payload.gateNotesByAgent.set(key, g.question);
+          const rawGates = parsedGates.data.result?.gates ?? parsedGates.data.gates ?? [];
+          for (let idx = 0; idx < rawGates.length; idx += 1) {
+            const parsedGate = CliGateRowSchema.safeParse(rawGates[idx]);
+            if (!parsedGate.success) {
+              payload.partialErrors.push(`第 ${idx + 1} 条 gate 记录校验失败`);
+              continue;
+            }
+            const g = parsedGate.data;
+            const status = (g.status ?? '').toLowerCase();
+            if (!g.question || status === 'resolved' || status === 'closed') {
+              continue;
+            }
+
+            const taskId = g.taskId ?? g.task_id ?? null;
+            const matchedAgent = payload.agents.find(
+              (a) =>
+                (taskId && a.taskId === taskId) ||
+                (g.terminalId && (a.terminalId === g.terminalId || a.id === g.terminalId)) ||
+                (g.workerId &&
+                  (a.id === g.workerId || a.paneKey === g.workerId || a.terminalId === g.workerId))
+            );
+
+            if (matchedAgent) {
+              payload.gateNotesByAgent.set(matchedAgent.id, g.question);
+              if (taskId) {
+                payload.gateNotesByAgent.set(taskId, g.question);
+              }
+              if (g.terminalId) {
+                payload.gateNotesByAgent.set(g.terminalId, g.question);
+              }
+              if (matchedAgent.state !== 'waiting' && matchedAgent.state !== 'blocked') {
+                const ws = payload.workspaces.find((w) => w.id === matchedAgent.workspaceId);
+                payload.unboundGates.push({
+                  id: `gate:orch:${g.id ?? taskId ?? idx}`,
+                  agentId: matchedAgent.id,
+                  agentName: matchedAgent.name,
+                  agentColor: matchedAgent.color,
+                  modelBadge: matchedAgent.modelBadge,
+                  workspaceId: matchedAgent.workspaceId,
+                  workspaceName: ws?.name ?? '编排任务',
+                  branch: ws?.branch ?? null,
+                  terminalId: matchedAgent.terminalId,
+                  state: 'waiting',
+                  reason: g.question,
+                  waitingSince: g.createdAt ?? now,
+                  actionHint: '请在 Orca 终端或编排控制面处理该审批门控'
+                });
+              }
+            } else {
+              // Surface unbound orchestration gate explicitly instead of silently dropping it
+              const label = taskId ? `编排任务 ${taskId}` : '未绑定编排审批';
+              payload.unboundGates.push({
+                id: `gate:orch:${g.id ?? taskId ?? idx}`,
+                agentId: taskId ? `task:${taskId}` : `gate:${g.id ?? idx}`,
+                agentName: label,
+                agentColor: '#D97706',
+                modelBadge: '编排门控',
+                workspaceId: null,
+                workspaceName: '未关联具体工作区',
+                branch: null,
+                terminalId: g.terminalId ?? null,
+                state: 'waiting',
+                reason: g.question,
+                waitingSince: g.createdAt ?? now,
+                actionHint: '请在 Orca CLI 执行 gate-resolve 处理'
+              });
             }
           }
         }
       } catch {
         // No active orchestration run — totally normal.
       }
+
+      if (this.stopped) return null;
 
       if (this.wasUnavailable) {
         this.wasUnavailable = false;
@@ -336,9 +505,11 @@ export class OrcaCliAdapter {
       this.onData(payload, now);
       return payload;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.wasUnavailable = true;
-      this.onUnavailable?.(`Orca CLI 轮询失败：${message}`, now);
+      if (!this.stopped) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.wasUnavailable = true;
+        this.onUnavailable?.(`Orca CLI 轮询失败：${message}`, now);
+      }
       return null;
     } finally {
       this.inFlight = false;
@@ -347,6 +518,7 @@ export class OrcaCliAdapter {
 
   start(): void {
     if (this.timer) return;
+    this.stopped = false;
     void this.pollOnce();
     this.timer = setInterval(() => {
       void this.pollOnce();
@@ -355,6 +527,7 @@ export class OrcaCliAdapter {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;

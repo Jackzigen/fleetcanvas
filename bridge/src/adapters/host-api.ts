@@ -1,10 +1,11 @@
 import path from 'node:path';
 import {
+  HostAgentRowSchema,
   HostAgentStatusChangedSchema,
-  HostAgentsListSchema,
-  HostProjectListSchema,
+  HostProjectSchema,
   HostToolHookSchema,
-  HostWorkspaceListSchema,
+  HostWorkspaceEventSchema,
+  HostWorkspaceSchema,
   formatModelBadge,
   makeAvatarLabel,
   pickAgentColor,
@@ -50,18 +51,26 @@ export interface FocusResult {
   reason?: string;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+}
+
 /**
  * Tier 1A Adapter: connects Orca Plugin Host API v1 (worker surface) to CollabStateMachine.
- * Strictly guards newer Host API calls with `host.has(...)` and parses every payload with
- * Zod `.passthrough()` so upstream changes never break the worker.
+ * Strictly guards newer Host API calls with `host.has(...)`, maps raw worktree IDs to canonical
+ * `workspace.list` IDs, parses every row tolerantly, and prevents stale async syncs from clobbering
+ * newer real-time events or leaking timers after `stop()`.
  */
 export class HostApiAdapter {
   private readonly orca: OrcaHostBridge;
   private readonly stateMachine: CollabStateMachine;
   private readonly disposables: OrcaDisposable[] = [];
   private readonly pollIntervalMs: number;
+  private readonly workspaceAliases = new Map<string, string>();
   private pollTimer: NodeJS.Timeout | null = null;
   private syncing = false;
+  private stopped = false;
+  private lifecycleGen = 0;
 
   constructor(
     orca: OrcaHostBridge,
@@ -73,13 +82,33 @@ export class HostApiAdapter {
     this.pollIntervalMs = options?.pollIntervalMs ?? 3000;
   }
 
+  private registerWorkspaceAlias(rawId: string | null | undefined, canonicalId: string | null | undefined): void {
+    const raw = rawId?.trim();
+    const canonical = canonicalId?.trim();
+    if (!raw || !canonical || raw === canonical) return;
+    this.workspaceAliases.set(raw, canonical);
+    this.stateMachine.registerWorkspaceAlias(raw, canonical);
+  }
+
+  private resolveWorkspaceId(rawId: string | null | undefined): string | null {
+    if (!rawId) return null;
+    const mapped = this.workspaceAliases.get(rawId);
+    return this.stateMachine.resolveWorkspaceId(mapped ?? rawId);
+  }
+
   /**
    * Attaches event listeners, observational tool hooks, and initial sync.
    */
   async start(): Promise<void> {
+    this.stopped = false;
+    const gen = ++this.lifecycleGen;
     this.attachEvents();
     this.attachHooks();
     await this.syncOnce();
+
+    if (this.stopped || this.lifecycleGen !== gen) {
+      return;
+    }
 
     if (!this.pollTimer) {
       this.pollTimer = setInterval(() => {
@@ -90,6 +119,8 @@ export class HostApiAdapter {
   }
 
   stop(): void {
+    this.stopped = true;
+    this.lifecycleGen += 1;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -105,20 +136,34 @@ export class HostApiAdapter {
   }
 
   private attachEvents(): void {
-    const onWorkspaceChange = () => {
+    const onWorkspaceLifecycle = (rawPayload: unknown) => {
+      if (this.stopped) return;
+      const parsed = HostWorkspaceEventSchema.safeParse(rawPayload);
+      if (parsed.success && parsed.data.workspaceId && parsed.data.workspaceListId) {
+        this.registerWorkspaceAlias(parsed.data.workspaceId, parsed.data.workspaceListId);
+      }
       void this.syncOnce();
     };
 
-    this.disposables.push(this.orca.events.on('workspace.created', onWorkspaceChange));
-    this.disposables.push(this.orca.events.on('workspace.removed', onWorkspaceChange));
-    this.disposables.push(this.orca.events.on('workspace.changed', onWorkspaceChange));
+    this.disposables.push(this.orca.events.on('workspace.created', onWorkspaceLifecycle));
+    this.disposables.push(this.orca.events.on('workspace.removed', onWorkspaceLifecycle));
+    this.disposables.push(
+      this.orca.events.on('workspace.changed', () => {
+        if (this.stopped) return;
+        void this.syncOnce();
+      })
+    );
 
     this.disposables.push(
       this.orca.events.on('agent.status.changed', (rawPayload) => {
+        if (this.stopped) return;
         const parsed = HostAgentStatusChangedSchema.safeParse(rawPayload);
         if (!parsed.success) return;
         const data = parsed.data;
-        const workspaceId = data.workspaceListId ?? data.workspaceId ?? null;
+        if (data.workspaceId && data.workspaceListId) {
+          this.registerWorkspaceAlias(data.workspaceId, data.workspaceListId);
+        }
+        const workspaceId = data.workspaceListId ?? this.resolveWorkspaceId(data.workspaceId);
         const agentId =
           data.sessionId ??
           data.terminalId ??
@@ -148,11 +193,12 @@ export class HostApiAdapter {
     // Purely observational: return immediately with undefined so we NEVER block or deny Orca.
     this.disposables.push(
       this.orca.hooks.on('agent.tool.before', (rawEvent) => {
+        if (this.stopped) return undefined;
         const parsed = HostToolHookSchema.safeParse(rawEvent);
         if (parsed.success) {
           this.stateMachine.applyToolHook('before', {
             agent: parsed.data.agent,
-            workspaceId: parsed.data.workspaceId ?? null,
+            workspaceId: this.resolveWorkspaceId(parsed.data.workspaceId),
             terminalId: parsed.data.terminalId ?? null,
             tool: parsed.data.tool,
             input: parsed.data.input,
@@ -165,11 +211,12 @@ export class HostApiAdapter {
 
     this.disposables.push(
       this.orca.hooks.on('agent.tool.after', (rawEvent) => {
+        if (this.stopped) return undefined;
         const parsed = HostToolHookSchema.safeParse(rawEvent);
         if (parsed.success) {
           this.stateMachine.applyToolHook('after', {
             agent: parsed.data.agent,
-            workspaceId: parsed.data.workspaceId ?? null,
+            workspaceId: this.resolveWorkspaceId(parsed.data.workspaceId),
             terminalId: parsed.data.terminalId ?? null,
             tool: parsed.data.tool,
             input: parsed.data.input,
@@ -186,18 +233,28 @@ export class HostApiAdapter {
    * Pulls projects, workspaces, and active agents from Orca Host API v1.
    */
   async syncOnce(now = Date.now()): Promise<boolean> {
-    if (this.syncing) return false;
+    if (this.syncing || this.stopped) return false;
     this.syncing = true;
+    const startGen = this.lifecycleGen;
+    const pollStartSeq = this.stateMachine.getRealtimeEventSeq();
 
     try {
+      const partialErrors: string[] = [];
       const projects: ProjectGroup[] = [];
       const projectById = new Map<string, ProjectGroup>();
 
       if (this.orca.host.has('project.list')) {
         const rawProjects = await this.orca.host.call('project.list', {}).catch(() => null);
-        const parsedProjects = HostProjectListSchema.safeParse(rawProjects);
-        if (parsedProjects.success) {
-          for (const p of parsedProjects.data.projects) {
+        const projRec = asRecord(rawProjects);
+        const projArray = Array.isArray(projRec?.projects) ? projRec.projects : null;
+        if (projArray) {
+          for (const rawItem of projArray) {
+            const parsedProject = HostProjectSchema.safeParse(rawItem);
+            if (!parsedProject.success) {
+              partialErrors.push('部分 project.list 记录解析失败');
+              continue;
+            }
+            const p = parsedProject.data;
             const proj: ProjectGroup = {
               id: p.id,
               name: p.name?.trim() || (p.path ? path.basename(p.path) : p.id),
@@ -211,70 +268,166 @@ export class HostApiAdapter {
         }
       }
 
+      if (this.stopped || this.lifecycleGen !== startGen) {
+        return false;
+      }
+
+      let workspaceListSucceeded = false;
       const workspaces: WorkspaceNode[] = [];
       if (this.orca.host.has('workspace.list')) {
         const params = this.orca.api.minor >= 7 ? { includeStatus: true } : {};
-        const rawWs = await this.orca.host.call('workspace.list', params);
-        const parsedWs = HostWorkspaceListSchema.safeParse(rawWs);
-        if (parsedWs.success) {
-          for (const w of parsedWs.data.workspaces) {
-            const projId = w.projectId ?? (w.project ? `proj:${w.project}` : 'proj:default');
-            let proj = projectById.get(projId);
-            if (!proj) {
-              proj = {
-                id: projId,
-                name: w.project?.trim() || (w.path ? path.basename(path.dirname(w.path)) : '工作空间'),
-                path: w.path ? path.dirname(w.path) : '',
-                hostId: w.hostId ?? 'local',
-                kind: w.kind === 'folder' ? 'folder' : 'git'
-              };
-              projectById.set(projId, proj);
-              projects.push(proj);
-            }
+        let rawWs: unknown;
+        try {
+          rawWs = await this.orca.host.call('workspace.list', params);
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (!this.stopped && this.lifecycleGen === startGen) {
+            this.stateMachine.setAdapterHealth('hostApi', 'degraded', now, `workspace.list 失败：${msg}`);
+          }
+          return false;
+        }
 
-            workspaces.push({
-              id: w.id,
-              projectId: proj.id,
-              projectName: proj.name,
-              name: w.name?.trim() || w.branch?.trim() || path.basename(w.path) || w.id,
-              path: w.path,
-              branch: w.branch ?? null,
-              kind: w.kind,
+        const wsRec = asRecord(rawWs);
+        const wsArray = Array.isArray(wsRec?.workspaces) ? wsRec.workspaces : null;
+        if (!wsArray) {
+          if (!this.stopped && this.lifecycleGen === startGen) {
+            this.stateMachine.setAdapterHealth('hostApi', 'degraded', now, 'workspace.list 返回格式异常');
+          }
+          return false;
+        }
+
+        workspaceListSucceeded = true;
+        const suffixCounts = new Map<string, number>();
+        const suffixCandidates: Array<{ rawSuffix: string; canonicalId: string }> = [];
+
+        for (const rawItem of wsArray) {
+          const parsedRow = HostWorkspaceSchema.safeParse(rawItem);
+          if (!parsedRow.success) {
+            partialErrors.push('部分 workspace.list 记录解析失败');
+            continue;
+          }
+          const w = parsedRow.data;
+          const extras = w as Record<string, unknown>;
+          if (typeof extras.worktreeId === 'string' && extras.worktreeId !== w.id) {
+            this.registerWorkspaceAlias(extras.worktreeId, w.id);
+          }
+          if (typeof extras.rawWorkspaceId === 'string' && extras.rawWorkspaceId !== w.id) {
+            this.registerWorkspaceAlias(extras.rawWorkspaceId, w.id);
+          }
+          if (w.id.startsWith('identity:')) {
+            const parts = w.id.split(':').filter(Boolean);
+            const trailing = parts[parts.length - 1];
+            if (trailing && trailing !== w.id) {
+              suffixCounts.set(trailing, (suffixCounts.get(trailing) ?? 0) + 1);
+              suffixCandidates.push({ rawSuffix: trailing, canonicalId: w.id });
+            }
+          }
+
+          const projId = w.projectId ?? (w.project ? `proj:${w.project}` : 'proj:default');
+          let proj = projectById.get(projId);
+          if (!proj) {
+            proj = {
+              id: projId,
+              name: w.project?.trim() || (w.path ? path.basename(path.dirname(w.path)) : '工作空间'),
+              path: w.path ? path.dirname(w.path) : '',
               hostId: w.hostId ?? 'local',
-              repoKey: null,
-              isGitRepo: w.kind === 'worktree',
-              dirtyFiles: [],
-              modules: [],
-              testStatus: 'unknown',
-              lastActivityAt: w.status?.lastActivityAt ?? null
-            });
+              kind: w.kind === 'folder' ? 'folder' : 'git'
+            };
+            projectById.set(projId, proj);
+            projects.push(proj);
+          }
+
+          workspaces.push({
+            id: w.id,
+            projectId: proj.id,
+            projectName: proj.name,
+            name: w.name?.trim() || w.branch?.trim() || path.basename(w.path) || w.id,
+            path: w.path,
+            branch: w.branch ?? null,
+            kind: w.kind,
+            hostId: w.hostId ?? 'local',
+            repoKey: null,
+            isGitRepo: w.kind === 'worktree',
+            dirtyFiles: [],
+            modules: [],
+            testStatus: 'unknown',
+            lastActivityAt: w.status?.lastActivityAt ?? null
+          });
+        }
+
+        // Only register unambiguous trailing IDs from `identity:...` canonical workspace IDs
+        for (const candidate of suffixCandidates) {
+          if (suffixCounts.get(candidate.rawSuffix) === 1) {
+            this.registerWorkspaceAlias(candidate.rawSuffix, candidate.canonicalId);
           }
         }
       }
 
-      this.stateMachine.ingestProjectsAndWorkspaces(projects, workspaces, now);
+      if (this.stopped || this.lifecycleGen !== startGen) {
+        return false;
+      }
+
+      if (workspaceListSucceeded) {
+        this.stateMachine.ingestProjectsAndWorkspaces(projects, workspaces, now);
+      }
 
       const agents: PresenceRecord[] = [];
+      const failedWorkspaceIds = new Set<string>();
+      let globalAgentsReadFailed = false;
+      let performedAgentsRead = false;
+
       if (this.orca.host.has('agents.list')) {
         const supportsWorkspaceId = this.orca.api.minor >= 10;
-        const targets =
-          supportsWorkspaceId && workspaces.length > 0
+        const targets: Array<{ workspaceId: string | undefined; projectId: string | null }> =
+          supportsWorkspaceId
             ? workspaces.map((w) => ({ workspaceId: w.id, projectId: w.projectId }))
             : [{ workspaceId: undefined, projectId: null }];
 
+        performedAgentsRead = true;
+
         for (const target of targets) {
-          const rawAgents = await this.orca.host
-            .call(
+          let rawAgents: unknown;
+          try {
+            rawAgents = await this.orca.host.call(
               'agents.list',
               target.workspaceId ? { workspaceId: target.workspaceId } : {}
-            )
-            .catch(() => null);
-          const parsedAgents = HostAgentsListSchema.safeParse(rawAgents);
-          if (!parsedAgents.success) continue;
+            );
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            if (target.workspaceId) {
+              failedWorkspaceIds.add(target.workspaceId);
+              partialErrors.push(`工作区 ${target.workspaceId} 读取 Agent 失败：${msg}`);
+            } else {
+              globalAgentsReadFailed = true;
+              partialErrors.push(`agents.list 失败：${msg}`);
+            }
+            continue;
+          }
 
-          for (let i = 0; i < parsedAgents.data.agents.length; i += 1) {
-            const a = parsedAgents.data.agents[i];
-            if (!a) continue;
+          if (this.stopped || this.lifecycleGen !== startGen) {
+            return false;
+          }
+
+          const agentsRec = asRecord(rawAgents);
+          const agentsArray = Array.isArray(agentsRec?.agents) ? agentsRec.agents : null;
+          if (!agentsArray) {
+            if (target.workspaceId) {
+              failedWorkspaceIds.add(target.workspaceId);
+              partialErrors.push(`工作区 ${target.workspaceId} 的 agents.list 格式异常`);
+            } else {
+              globalAgentsReadFailed = true;
+              partialErrors.push('agents.list 返回格式异常');
+            }
+            continue;
+          }
+
+          for (let i = 0; i < agentsArray.length; i += 1) {
+            const parsedAgent = HostAgentRowSchema.safeParse(agentsArray[i]);
+            if (!parsedAgent.success) {
+              partialErrors.push(`工作区 ${target.workspaceId ?? 'focused'} 部分 Agent 记录解析失败`);
+              continue;
+            }
+            const a = parsedAgent.data;
             const agentId =
               a.sessionId ??
               a.terminalId ??
@@ -295,6 +448,7 @@ export class HostApiAdapter {
               terminalId: a.terminalId ?? null,
               paneKey: null,
               parentAgentId: null,
+              taskId: null,
               taskTitle: a.task?.title ?? null,
               stateStartedAt: a.stateStartedAt ?? now,
               lastSeenAt: now,
@@ -304,15 +458,43 @@ export class HostApiAdapter {
         }
       }
 
-      if (agents.length > 0 || workspaces.length > 0) {
-        this.stateMachine.ingestAgents(agents, now, { replaceMissing: true });
+      if (this.stopped || this.lifecycleGen !== startGen) {
+        return false;
       }
+
+      // Always reconcile missing agents on a successful poll — including an authoritative empty result
+      // (e.g. when the last workspace was removed) — while preserving agents in workspaces that failed to read.
+      if (performedAgentsRead && !globalAgentsReadFailed) {
+        this.stateMachine.ingestAgents(agents, now, {
+          replaceMissing: true,
+          preserveWorkspaceIds: failedWorkspaceIds.size > 0 ? failedWorkspaceIds : undefined,
+          pollStartSeq
+        });
+      } else if (!performedAgentsRead && workspaceListSucceeded && workspaces.length === 0) {
+        this.stateMachine.ingestAgents([], now, {
+          replaceMissing: true,
+          pollStartSeq
+        });
+      }
+
+      if (failedWorkspaceIds.size > 0 || globalAgentsReadFailed || partialErrors.length > 0) {
+        this.stateMachine.setAdapterHealth(
+          'hostApi',
+          'degraded',
+          now,
+          partialErrors[0] ?? 'Host API 部分数据同步降级'
+        );
+        return false;
+      }
+
       this.stateMachine.setAdapterHealth('hostApi', 'connected', now);
       return true;
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      this.stateMachine.setAdapterHealth('hostApi', 'degraded', now, msg);
-      this.orca.log?.(`[FleetCanvas] Host API sync degraded: ${msg}`);
+      if (!this.stopped && this.lifecycleGen === startGen) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.stateMachine.setAdapterHealth('hostApi', 'degraded', now, msg);
+        this.orca.log?.(`[FleetCanvas] Host API sync degraded: ${msg}`);
+      }
       return false;
     } finally {
       this.syncing = false;
@@ -338,9 +520,10 @@ export class HostApiAdapter {
       }
     }
 
-    if (req.workspaceId && this.orca.host.has('workspace.open')) {
+    const canonicalWsId = this.resolveWorkspaceId(req.workspaceId);
+    if (canonicalWsId && this.orca.host.has('workspace.open')) {
       try {
-        await this.orca.host.call('workspace.open', { workspaceId: req.workspaceId });
+        await this.orca.host.call('workspace.open', { workspaceId: canonicalWsId });
         return { focused: true, via: 'workspace.open' };
       } catch (error) {
         return {

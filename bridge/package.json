@@ -7,7 +7,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "fleetcanvas": "./dist/cli.js"
+    "fleetcanvas": "./dist/bin.js"
   },
   "exports": {
     ".": {
@@ -17,16 +17,19 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "dev:demo": "tsx src/cli.ts --demo --no-open",
-    "dev:watch": "tsx src/cli.ts --watch --no-open",
-    "build": "tsc -p tsconfig.json",
+    "dev:demo": "tsx src/bin.ts --demo --no-open --allow-origin http://127.0.0.1:5173 --allow-origin http://localhost:5173",
+    "dev:watch": "tsx src/bin.ts --watch --no-open --allow-origin http://127.0.0.1:5173 --allow-origin http://localhost:5173",
+    "build": "tsc -p tsconfig.json && node scripts/sync-package-assets.mjs",
+    "sync:web": "node scripts/sync-package-assets.mjs --require-web",
+    "prepack": "pnpm --filter @fleetcanvas/web build && pnpm build && node scripts/sync-package-assets.mjs --require-web",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint \"src/**/*.ts\" \"tests/**/*.ts\"",
     "test": "vitest run",
-    "start": "node dist/cli.js"
+    "start": "node dist/bin.js"
   },
   "dependencies": {
     "ws": "^8.18.1",

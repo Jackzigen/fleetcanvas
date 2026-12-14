@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   deriveModulePath,
   extractFilePathFromToolInput,
@@ -30,6 +31,8 @@ import {
 export interface CollabStateMachineOptions {
   mode?: BridgeMode;
   agentTimeoutMs?: number;
+  disconnectedTtlMs?: number;
+  maxDisconnectedAgents?: number;
   handoffTtlMs?: number;
   maxActivities?: number;
 }
@@ -80,20 +83,29 @@ export type SnapshotListener = (snapshot: CollabSnapshot) => void;
  */
 export class CollabStateMachine {
   private readonly mode: BridgeMode;
+  private readonly bootId: string;
   private readonly agentTimeoutMs: number;
+  private readonly disconnectedTtlMs: number;
+  private readonly maxDisconnectedAgents: number;
   private readonly handoffTtlMs: number;
   private readonly maxActivities: number;
 
   private version = 1;
   private seq = 0;
+  private realtimeEventSeq = 0;
   private lastUpdatedAt: number;
+  private lastGitScanGeneration = 0;
 
   private projects = new Map<string, ProjectGroup>();
   private workspaces = new Map<string, WorkspaceNode>();
+  private workspaceAliases = new Map<string, string>();
   private agents = new Map<string, PresenceRecord>();
   private cursors = new Map<string, CursorState>();
+  private lastRealtimeSeqByAgent = new Map<string, number>();
+  private lastStatusReceivedAtByAgent = new Map<string, number>();
   private conflicts: FileConflict[] = [];
   private gateReasons = new Map<string, string>();
+  private unboundGates: DecisionGate[] = [];
   private handoffs: HandoffPulse[] = [];
   private activities: ActivityEvent[] = [];
 
@@ -107,7 +119,10 @@ export class CollabStateMachine {
 
   constructor(options?: CollabStateMachineOptions) {
     this.mode = options?.mode ?? 'watch';
+    this.bootId = randomUUID();
     this.agentTimeoutMs = options?.agentTimeoutMs ?? 45_000;
+    this.disconnectedTtlMs = options?.disconnectedTtlMs ?? 10 * 60_000;
+    this.maxDisconnectedAgents = options?.maxDisconnectedAgents ?? 50;
     this.handoffTtlMs = options?.handoffTtlMs ?? 8_000;
     this.maxActivities = options?.maxActivities ?? 80;
     this.lastUpdatedAt = Date.now();
@@ -118,6 +133,158 @@ export class CollabStateMachine {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  /**
+   * Monotonic counter incremented on every real-time status or tool hook event.
+   * Adapters capture this before async polls and pass it back as `pollStartSeq`
+   * so stale in-flight polls can never overwrite newer real-time events.
+   */
+  getRealtimeEventSeq(): number {
+    return this.realtimeEventSeq;
+  }
+
+  /**
+   * Maps a raw Orca workspace/worktree ID to its canonical `workspace.list` ID (e.g. `identity:...`).
+   */
+  registerWorkspaceAlias(rawWorkspaceId: string, canonicalWorkspaceId: string): void {
+    const raw = rawWorkspaceId.trim();
+    const canonical = canonicalWorkspaceId.trim();
+    if (!raw || !canonical || raw === canonical) return;
+    this.workspaceAliases.set(raw, canonical);
+  }
+
+  resolveWorkspaceId(
+    rawId: string | null | undefined,
+    fallbackKnownId?: string | null
+  ): string | null {
+    if (rawId) {
+      if (this.workspaces.has(rawId)) return rawId;
+      const mapped = this.workspaceAliases.get(rawId);
+      if (mapped && this.workspaces.has(mapped)) return mapped;
+      if (fallbackKnownId && this.workspaces.has(fallbackKnownId)) {
+        return fallbackKnownId;
+      }
+      return mapped ?? rawId;
+    }
+    return fallbackKnownId ?? null;
+  }
+
+  private findWorkspaceByFilePath(rawInput: unknown): WorkspaceNode | undefined {
+    const candidatePath = extractFilePathFromToolInput(rawInput);
+    if (!candidatePath) return undefined;
+    const normalizedInput =
+      typeof rawInput === 'object' && rawInput !== null
+        ? (['file_path', 'filePath', 'path', 'target_file']
+            .map((k) => (rawInput as Record<string, unknown>)[k])
+            .find((v): v is string => typeof v === 'string') ?? '')
+            .replace(/\\/g, '/')
+        : '';
+    if (!normalizedInput) return undefined;
+    for (const ws of this.workspaces.values()) {
+      const wsRoot = ws.path.replace(/\\/g, '/').replace(/\/+$/, '');
+      if (wsRoot && (normalizedInput === wsRoot || normalizedInput.startsWith(`${wsRoot}/`))) {
+        return ws;
+      }
+    }
+    return undefined;
+  }
+
+  private findExistingAgent(identity: {
+    id?: string | null;
+    terminalId?: string | null;
+    paneKey?: string | null;
+  }): PresenceRecord | undefined {
+    if (identity.id) {
+      const direct = this.agents.get(identity.id);
+      if (direct) return direct;
+    }
+    if (identity.terminalId) {
+      for (const a of this.agents.values()) {
+        if (a.terminalId && a.terminalId === identity.terminalId) {
+          return a;
+        }
+      }
+    }
+    if (identity.paneKey) {
+      for (const a of this.agents.values()) {
+        if (a.paneKey && a.paneKey === identity.paneKey) {
+          return a;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private rekeyAgent(oldId: string, newId: string): void {
+    if (oldId === newId) return;
+    const oldAgent = this.agents.get(oldId);
+    if (oldAgent) {
+      this.agents.delete(oldId);
+      this.agents.set(newId, { ...oldAgent, id: newId });
+    }
+    const oldCursor = this.cursors.get(oldId);
+    if (oldCursor) {
+      this.cursors.delete(oldId);
+      if (!this.cursors.has(newId)) {
+        this.cursors.set(newId, { ...oldCursor, agentId: newId });
+      }
+    }
+    const oldGate = this.gateReasons.get(oldId);
+    if (oldGate !== undefined) {
+      this.gateReasons.delete(oldId);
+      if (!this.gateReasons.has(newId)) {
+        this.gateReasons.set(newId, oldGate);
+      }
+    }
+    const oldSeq = this.lastRealtimeSeqByAgent.get(oldId);
+    if (oldSeq !== undefined) {
+      this.lastRealtimeSeqByAgent.delete(oldId);
+      const prevNew = this.lastRealtimeSeqByAgent.get(newId) ?? 0;
+      this.lastRealtimeSeqByAgent.set(newId, Math.max(prevNew, oldSeq));
+    }
+    const oldStatusAt = this.lastStatusReceivedAtByAgent.get(oldId);
+    if (oldStatusAt !== undefined) {
+      this.lastStatusReceivedAtByAgent.delete(oldId);
+      const prevNewAt = this.lastStatusReceivedAtByAgent.get(newId) ?? 0;
+      this.lastStatusReceivedAtByAgent.set(newId, Math.max(prevNewAt, oldStatusAt));
+    }
+  }
+
+  private pruneDisconnectedAgents(now: number): boolean {
+    let removed = false;
+    const disconnected: PresenceRecord[] = [];
+
+    for (const agent of this.agents.values()) {
+      if (agent.state !== 'disconnected') continue;
+      if (now - agent.stateStartedAt > this.disconnectedTtlMs) {
+        this.agents.delete(agent.id);
+        this.cursors.delete(agent.id);
+        this.gateReasons.delete(agent.id);
+        this.lastRealtimeSeqByAgent.delete(agent.id);
+        this.lastStatusReceivedAtByAgent.delete(agent.id);
+        removed = true;
+      } else {
+        disconnected.push(agent);
+      }
+    }
+
+    if (disconnected.length > this.maxDisconnectedAgents) {
+      disconnected.sort((a, b) => a.stateStartedAt - b.stateStartedAt);
+      const excess = disconnected.length - this.maxDisconnectedAgents;
+      for (let i = 0; i < excess; i += 1) {
+        const victim = disconnected[i];
+        if (!victim) continue;
+        this.agents.delete(victim.id);
+        this.cursors.delete(victim.id);
+        this.gateReasons.delete(victim.id);
+        this.lastRealtimeSeqByAgent.delete(victim.id);
+        this.lastStatusReceivedAtByAgent.delete(victim.id);
+        removed = true;
+      }
+    }
+
+    return removed;
   }
 
   private emit(now: number): CollabSnapshot {
@@ -188,17 +355,22 @@ export class CollabStateMachine {
   reset(now = Date.now()): CollabSnapshot {
     this.projects.clear();
     this.workspaces.clear();
+    this.workspaceAliases.clear();
     this.agents.clear();
     this.cursors.clear();
+    this.lastRealtimeSeqByAgent.clear();
+    this.lastStatusReceivedAtByAgent.clear();
     this.conflicts = [];
     this.gateReasons.clear();
+    this.unboundGates = [];
     this.handoffs = [];
     this.activities = [];
+    this.lastGitScanGeneration = 0;
     return this.emit(now);
   }
 
   /**
-   * Ingests projects and workspaces, preserving Git scan enrichment on matching workspace IDs.
+   * Ingests projects and workspaces, preserving Git scan enrichment on matching workspace IDs/paths.
    */
   ingestProjectsAndWorkspaces(
     projects: ProjectGroup[],
@@ -213,22 +385,38 @@ export class CollabStateMachine {
     const nextWorkspaces = new Map<string, WorkspaceNode>();
     for (const ws of workspaces) {
       const prev = this.workspaces.get(ws.id);
+      const samePath = prev && prev.path === ws.path;
       nextWorkspaces.set(ws.id, {
         ...ws,
-        repoKey: ws.repoKey ?? prev?.repoKey ?? null,
-        isGitRepo: ws.isGitRepo ?? prev?.isGitRepo ?? false,
-        dirtyFiles: ws.dirtyFiles.length > 0 ? ws.dirtyFiles : (prev?.dirtyFiles ?? []),
-        modules: ws.modules.length > 0 ? ws.modules : (prev?.modules ?? []),
-        testStatus: ws.testStatus !== 'unknown' ? ws.testStatus : (prev?.testStatus ?? 'unknown')
+        repoKey: ws.repoKey ?? (samePath ? prev.repoKey : null),
+        worktreeKey: ws.worktreeKey ?? (samePath ? (prev.worktreeKey ?? null) : null),
+        isGitRepo: ws.isGitRepo ?? (samePath ? prev.isGitRepo : false),
+        dirtyFiles:
+          ws.dirtyFiles.length > 0 ? ws.dirtyFiles : (samePath ? prev.dirtyFiles : []),
+        modules: ws.modules.length > 0 ? ws.modules : (samePath ? prev.modules : []),
+        testStatus:
+          ws.testStatus !== 'unknown' ? ws.testStatus : (samePath ? prev.testStatus : 'unknown'),
+        scanStale: ws.scanStale ?? (samePath ? prev.scanStale : false),
+        lastScanError: ws.lastScanError ?? (samePath ? prev.lastScanError : null)
       });
     }
     this.workspaces = nextWorkspaces;
+
+    // Clean out workspace aliases pointing to workspaces that no longer exist
+    for (const [rawId, canonicalId] of this.workspaceAliases.entries()) {
+      if (!this.workspaces.has(canonicalId)) {
+        this.workspaceAliases.delete(rawId);
+      }
+    }
+
     this.recomputeConflicts(now);
     return this.emit(now);
   }
 
   /**
    * Upserts agents (e.g. from Host API or CLI poll) and keeps cursors synchronized.
+   * Respects poll freshness (`pollStartedAt`) so delayed poll responses never clobber newer
+   * real-time events, and preserves agents in workspaces whose individual read failed.
    */
   ingestAgents(
     incoming: PresenceRecord[],
@@ -237,20 +425,88 @@ export class CollabStateMachine {
       replaceMissing?: boolean;
       cursors?: CursorState[];
       gateNotesByAgent?: Map<string, string>;
+      unboundGates?: DecisionGate[];
+      preserveWorkspaceIds?: ReadonlySet<string>;
+      pollStartSeq?: number;
     }
   ): CollabSnapshot {
     const incomingIds = new Set<string>();
+    const pollStartSeq = options?.pollStartSeq;
 
-    for (const agent of incoming) {
+    for (const rawAgent of incoming) {
+      const directPrev = this.agents.get(rawAgent.id);
+      if (!directPrev) {
+        const matched = this.findExistingAgent({
+          terminalId: rawAgent.terminalId,
+          paneKey: rawAgent.paneKey
+        });
+        if (
+          matched &&
+          matched.id !== rawAgent.id &&
+          !incomingIds.has(matched.id) &&
+          (matched.id === rawAgent.terminalId ||
+            matched.id === rawAgent.paneKey ||
+            matched.workspaceId === rawAgent.workspaceId)
+        ) {
+          this.rekeyAgent(matched.id, rawAgent.id);
+        }
+      }
+
+      const prev = this.agents.get(rawAgent.id);
+      const resolvedWorkspaceId = this.resolveWorkspaceId(
+        rawAgent.workspaceId,
+        prev?.workspaceId ?? null
+      );
+      const ws = resolvedWorkspaceId ? this.workspaces.get(resolvedWorkspaceId) : undefined;
+      const agent: PresenceRecord = {
+        ...rawAgent,
+        workspaceId: resolvedWorkspaceId,
+        projectId: ws?.projectId ?? rawAgent.projectId ?? prev?.projectId ?? null,
+        terminalId: rawAgent.terminalId ?? prev?.terminalId ?? null,
+        paneKey: rawAgent.paneKey ?? prev?.paneKey ?? null,
+        taskId: rawAgent.taskId ?? prev?.taskId ?? null
+      };
+
       incomingIds.add(agent.id);
-      const prev = this.agents.get(agent.id);
+
+      // Guard against stale async poll overwriting a newer real-time status/tool event
+      const agentRealtimeSeq = this.lastRealtimeSeqByAgent.get(agent.id) ?? 0;
+      const isStaleComparedToRealtime =
+        prev !== undefined && pollStartSeq !== undefined && agentRealtimeSeq > pollStartSeq;
+
+      if (isStaleComparedToRealtime) {
+        const preservedWorkspaceId =
+          prev.workspaceId && this.workspaces.has(prev.workspaceId)
+            ? prev.workspaceId
+            : agent.workspaceId;
+        const mergedStaleSafe: PresenceRecord = {
+          ...prev,
+          name: prev.name || agent.name,
+          terminalId: prev.terminalId ?? agent.terminalId,
+          paneKey: prev.paneKey ?? agent.paneKey,
+          taskId: prev.taskId ?? agent.taskId,
+          taskTitle: prev.taskTitle ?? agent.taskTitle,
+          workspaceId: preservedWorkspaceId,
+          projectId:
+            (preservedWorkspaceId ? this.workspaces.get(preservedWorkspaceId)?.projectId : null) ??
+            prev.projectId ??
+            agent.projectId,
+          lastSeenAt: Math.max(prev.lastSeenAt, now)
+        };
+        this.agents.set(agent.id, mergedStaleSafe);
+        const existingCursor = this.cursors.get(agent.id);
+        if (existingCursor && preservedWorkspaceId && existingCursor.workspaceId !== preservedWorkspaceId) {
+          existingCursor.workspaceId = preservedWorkspaceId;
+        }
+        continue;
+      }
 
       const merged: PresenceRecord = {
         ...agent,
         color: prev?.color ?? agent.color,
         stateStartedAt:
           prev && prev.state === agent.state ? prev.stateStartedAt : (agent.stateStartedAt || now),
-        lastSeenAt: now,
+        lastSeenAt: Math.max(prev?.lastSeenAt ?? 0, now),
         testStatus:
           agent.testStatus !== 'unknown' ? agent.testStatus : (prev?.testStatus ?? 'unknown')
       };
@@ -285,7 +541,8 @@ export class CollabStateMachine {
         this.gateReasons.delete(merged.id);
       }
 
-      if (!this.cursors.has(agent.id)) {
+      const existingCursor = this.cursors.get(agent.id);
+      if (!existingCursor) {
         this.cursors.set(agent.id, {
           agentId: agent.id,
           workspaceId: merged.workspaceId,
@@ -296,38 +553,71 @@ export class CollabStateMachine {
           toolName: null,
           updatedAt: now
         });
+      } else {
+        // Always keep cursor workspace aligned with authoritative agent workspace on poll merge
+        existingCursor.workspaceId = merged.workspaceId;
+        if (prev && prev.state !== merged.state && merged.state !== 'working') {
+          existingCursor.actionLabel = formatDefaultStateLabel(merged.state);
+          existingCursor.updatedAt = now;
+        }
       }
     }
 
     if (options?.cursors) {
       for (const cursor of options.cursors) {
-        this.cursors.set(cursor.agentId, { ...cursor });
+        const agent = this.agents.get(cursor.agentId);
+        this.cursors.set(cursor.agentId, {
+          ...cursor,
+          workspaceId: agent?.workspaceId ?? this.resolveWorkspaceId(cursor.workspaceId)
+        });
       }
     }
 
     if (options?.gateNotesByAgent) {
       for (const [key, note] of options.gateNotesByAgent.entries()) {
         for (const agent of this.agents.values()) {
-          if (agent.id === key || agent.terminalId === key || agent.paneKey === key) {
+          if (
+            agent.id === key ||
+            agent.terminalId === key ||
+            agent.paneKey === key ||
+            (agent.taskId && agent.taskId === key)
+          ) {
             this.gateReasons.set(agent.id, note);
           }
         }
       }
     }
 
+    if (options?.unboundGates !== undefined) {
+      this.unboundGates = options.unboundGates.map((g) => ({ ...g }));
+    }
+
     if (options?.replaceMissing) {
+      const preserveWs = options.preserveWorkspaceIds;
       for (const [id, existing] of this.agents.entries()) {
-        if (!incomingIds.has(id) && existing.state !== 'disconnected') {
-          this.agents.set(id, {
-            ...existing,
-            state: 'disconnected',
-            stateStartedAt: now
-          });
-          this.gateReasons.delete(id);
+        if (incomingIds.has(id) || existing.state === 'disconnected') continue;
+        if (preserveWs && existing.workspaceId && preserveWs.has(existing.workspaceId)) {
+          continue;
+        }
+        const agentRealtimeSeq = this.lastRealtimeSeqByAgent.get(id) ?? 0;
+        if (pollStartSeq !== undefined && agentRealtimeSeq > pollStartSeq) {
+          continue;
+        }
+        this.agents.set(id, {
+          ...existing,
+          state: 'disconnected',
+          stateStartedAt: now
+        });
+        this.gateReasons.delete(id);
+        const cursor = this.cursors.get(id);
+        if (cursor) {
+          cursor.actionLabel = formatDefaultStateLabel('disconnected');
+          cursor.updatedAt = now;
         }
       }
     }
 
+    this.pruneDisconnectedAgents(now);
     this.recomputeConflicts(now);
     return this.emit(now);
   }
@@ -336,18 +626,38 @@ export class CollabStateMachine {
    * Handles real-time `agent.status.changed` event from Host API or simulation.
    */
   applyAgentStatusChanged(event: AgentStatusEventInput, now = Date.now()): CollabSnapshot {
-    const prev = this.agents.get(event.id);
+    const prev = this.findExistingAgent({
+      id: event.id,
+      terminalId: event.terminalId,
+      paneKey: event.paneKey
+    });
+    const resolvedId = prev?.id ?? event.id;
+    const prevStatusAt = this.lastStatusReceivedAtByAgent.get(resolvedId);
+    if (prev && prevStatusAt !== undefined && now < prevStatusAt) {
+      // Reject strictly older out-of-order status event
+      return this.getSnapshot(this.lastUpdatedAt);
+    }
+
     const kind = event.agentKind ?? prev?.agentKind ?? 'agent';
     const name = event.name ?? prev?.name ?? `${formatModelBadge(kind)} 同事`;
-    const workspaceId = event.workspaceId ?? prev?.workspaceId ?? null;
+    const workspaceId = this.resolveWorkspaceId(event.workspaceId, prev?.workspaceId ?? null);
     const ws = workspaceId ? this.workspaces.get(workspaceId) : undefined;
 
+    if (
+      event.workspaceId &&
+      prev?.workspaceId &&
+      this.workspaces.has(prev.workspaceId) &&
+      !this.workspaces.has(event.workspaceId)
+    ) {
+      this.registerWorkspaceAlias(event.workspaceId, prev.workspaceId);
+    }
+
     const next: PresenceRecord = {
-      id: event.id,
+      id: resolvedId,
       name,
       agentKind: kind,
       modelBadge: prev?.modelBadge ?? formatModelBadge(kind),
-      color: prev?.color ?? pickAgentColor(event.id, kind),
+      color: prev?.color ?? pickAgentColor(resolvedId, kind),
       avatarLabel: prev?.avatarLabel ?? makeAvatarLabel(name),
       state: event.state,
       workspaceId,
@@ -355,6 +665,7 @@ export class CollabStateMachine {
       terminalId: event.terminalId ?? prev?.terminalId ?? null,
       paneKey: event.paneKey ?? prev?.paneKey ?? null,
       parentAgentId: prev?.parentAgentId ?? null,
+      taskId: prev?.taskId ?? null,
       taskTitle: event.taskTitle ?? prev?.taskTitle ?? null,
       stateStartedAt:
         prev && prev.state === event.state
@@ -364,11 +675,15 @@ export class CollabStateMachine {
       testStatus: prev?.testStatus ?? 'unknown'
     };
 
-    this.agents.set(event.id, next);
+    this.agents.set(resolvedId, next);
+    this.realtimeEventSeq += 1;
+    this.lastRealtimeSeqByAgent.set(resolvedId, this.realtimeEventSeq);
+    this.lastStatusReceivedAtByAgent.set(resolvedId, now);
 
     if (event.state === 'waiting' || event.state === 'blocked') {
-      const reason = event.reason ?? this.gateReasons.get(event.id) ?? formatDefaultStateLabel(event.state);
-      this.gateReasons.set(event.id, reason);
+      const reason =
+        event.reason ?? this.gateReasons.get(resolvedId) ?? formatDefaultStateLabel(event.state);
+      this.gateReasons.set(resolvedId, reason);
       if (!prev || (prev.state !== 'waiting' && prev.state !== 'blocked')) {
         this.pushActivity('gate', `${next.name}：${reason}`, now, {
           agentId: next.id,
@@ -376,12 +691,12 @@ export class CollabStateMachine {
         });
       }
     } else {
-      this.gateReasons.delete(event.id);
+      this.gateReasons.delete(resolvedId);
     }
 
-    const prevCursor = this.cursors.get(event.id);
-    this.cursors.set(event.id, {
-      agentId: event.id,
+    const prevCursor = this.cursors.get(resolvedId);
+    this.cursors.set(resolvedId, {
+      agentId: resolvedId,
       workspaceId,
       modulePath: prevCursor?.modulePath ?? null,
       filePath: prevCursor?.filePath ?? null,
@@ -403,28 +718,54 @@ export class CollabStateMachine {
   /**
    * Handles real-time `agent.tool.before` / `agent.tool.after` hooks to glide cursors
    * smoothly onto the target file/module card with live Chinese action bubbles.
+   * Preserves canonical `workspace.list` IDs even when tool hooks deliver raw worktree IDs.
    */
   applyToolHook(phase: 'before' | 'after', event: ToolHookEventInput, now = Date.now()): CollabSnapshot {
-    // Match existing agent by explicit agentId, terminalId, or (workspaceId + agent kind)
-    let matchedAgent: PresenceRecord | undefined = event.agentId
-      ? this.agents.get(event.agentId)
-      : undefined;
+    const resolvedEventWs = this.resolveWorkspaceId(event.workspaceId);
 
-    if (!matchedAgent && event.terminalId) {
+    // Match existing agent by explicit agentId, terminalId, or (canonical workspaceId + agent kind)
+    let matchedAgent: PresenceRecord | undefined = this.findExistingAgent({
+      id: event.agentId,
+      terminalId: event.terminalId
+    });
+
+    if (!matchedAgent && resolvedEventWs) {
       for (const a of this.agents.values()) {
-        if (a.terminalId === event.terminalId) {
+        if (
+          a.workspaceId === resolvedEventWs &&
+          a.agentKind.toLowerCase() === event.agent.toLowerCase()
+        ) {
           matchedAgent = a;
           break;
         }
       }
     }
 
-    if (!matchedAgent && event.workspaceId) {
-      for (const a of this.agents.values()) {
-        if (a.workspaceId === event.workspaceId && a.agentKind.toLowerCase() === event.agent.toLowerCase()) {
-          matchedAgent = a;
-          break;
+    // Determine canonical workspaceId without letting raw unmapped hook IDs overwrite canonical IDs
+    let workspaceId: string | null = null;
+    if (matchedAgent?.workspaceId && this.workspaces.has(matchedAgent.workspaceId)) {
+      if (event.workspaceId && this.workspaces.has(event.workspaceId)) {
+        workspaceId = event.workspaceId;
+      } else if (resolvedEventWs && this.workspaces.has(resolvedEventWs)) {
+        workspaceId = resolvedEventWs;
+      } else {
+        // Hook passed a raw worktree ID while matched agent has canonical workspaceListId -> learn alias & preserve canonical!
+        if (event.workspaceId) {
+          this.registerWorkspaceAlias(event.workspaceId, matchedAgent.workspaceId);
         }
+        workspaceId = matchedAgent.workspaceId;
+      }
+    } else if (resolvedEventWs && this.workspaces.has(resolvedEventWs)) {
+      workspaceId = resolvedEventWs;
+    } else {
+      const pathMatchedWs = this.findWorkspaceByFilePath(event.input);
+      if (pathMatchedWs) {
+        if (event.workspaceId) {
+          this.registerWorkspaceAlias(event.workspaceId, pathMatchedWs.id);
+        }
+        workspaceId = pathMatchedWs.id;
+      } else {
+        workspaceId = matchedAgent?.workspaceId ?? resolvedEventWs ?? null;
       }
     }
 
@@ -432,9 +773,8 @@ export class CollabStateMachine {
       matchedAgent?.id ??
       event.agentId ??
       event.terminalId ??
-      `${event.workspaceId ?? 'global'}:${event.agent}`;
+      `${workspaceId ?? 'global'}:${event.agent}`;
 
-    const workspaceId = event.workspaceId ?? matchedAgent?.workspaceId ?? null;
     const ws = workspaceId ? this.workspaces.get(workspaceId) : undefined;
 
     if (!matchedAgent) {
@@ -452,6 +792,7 @@ export class CollabStateMachine {
         terminalId: event.terminalId,
         paneKey: null,
         parentAgentId: null,
+        taskId: null,
         taskTitle: null,
         stateStartedAt: now,
         lastSeenAt: now,
@@ -462,10 +803,14 @@ export class CollabStateMachine {
         ...matchedAgent,
         state: matchedAgent.state === 'disconnected' ? 'working' : matchedAgent.state,
         workspaceId: workspaceId ?? matchedAgent.workspaceId,
+        projectId: ws?.projectId ?? matchedAgent.projectId,
+        terminalId: matchedAgent.terminalId ?? event.terminalId,
         lastSeenAt: now
       };
     }
     this.agents.set(agentId, matchedAgent);
+    this.realtimeEventSeq += 1;
+    this.lastRealtimeSeqByAgent.set(agentId, this.realtimeEventSeq);
 
     const extractedPath = extractFilePathFromToolInput(event.input, ws?.path);
     const prevCursor = this.cursors.get(agentId);
@@ -501,6 +846,7 @@ export class CollabStateMachine {
       });
     }
 
+    this.recomputeConflicts(now);
     return this.emit(now);
   }
 
@@ -509,7 +855,7 @@ export class CollabStateMachine {
    */
   applySubagentSpawn(input: SubagentSpawnInput, now = Date.now()): CollabSnapshot {
     const parent = this.agents.get(input.parentAgentId);
-    const workspaceId = input.workspaceId ?? parent?.workspaceId ?? null;
+    const workspaceId = this.resolveWorkspaceId(input.workspaceId, parent?.workspaceId ?? null);
     const ws = workspaceId ? this.workspaces.get(workspaceId) : undefined;
 
     const child: PresenceRecord = {
@@ -525,6 +871,7 @@ export class CollabStateMachine {
       terminalId: parent?.terminalId ?? null,
       paneKey: null,
       parentAgentId: input.parentAgentId,
+      taskId: null,
       taskTitle: input.taskTitle ?? null,
       stateStartedAt: now,
       lastSeenAt: now,
@@ -567,19 +914,67 @@ export class CollabStateMachine {
 
   /**
    * Applies Tier 1C Git scan results and recomputes cross-worktree file collisions.
+   * - Rejects out-of-order scan generations and deleted/re-pathed workspaces.
+   * - On `error` outcomes, preserves previous dirtyFiles & conflicts and marks workspace stale + health degraded.
    */
-  applyGitScan(results: GitWorkspaceScanResult[], now = Date.now()): CollabSnapshot {
+  applyGitScan(
+    results: GitWorkspaceScanResult[],
+    now = Date.now(),
+    options?: { scanGeneration?: number }
+  ): CollabSnapshot {
+    if (
+      options?.scanGeneration !== undefined &&
+      options.scanGeneration < this.lastGitScanGeneration
+    ) {
+      return this.getSnapshot(this.lastUpdatedAt);
+    }
+    if (options?.scanGeneration !== undefined) {
+      this.lastGitScanGeneration = options.scanGeneration;
+    }
+
     const previousConflictIds = new Set(this.conflicts.map((c) => c.id));
+    let hadScanError = false;
+    let lastErrorMessage: string | null = null;
 
     for (const scan of results) {
       const ws = this.workspaces.get(scan.workspaceId);
       if (!ws) continue;
+      // Guard against workspace path changing while async Git scan was in flight
+      if (ws.path && scan.workspacePath && ws.path !== scan.workspacePath) {
+        continue;
+      }
 
-      ws.isGitRepo = scan.isGitRepo;
+      const outcome =
+        scan.status ?? (scan.error ? 'error' : scan.isGitRepo ? 'ok' : 'not-git');
+
+      if (outcome === 'error') {
+        hadScanError = true;
+        lastErrorMessage = scan.error ?? 'Git 工作树扫描失败';
+        ws.scanStale = true;
+        ws.lastScanError = lastErrorMessage;
+        // Preserve previous dirtyFiles, modules, repoKey, worktreeKey, and conflicts!
+        continue;
+      }
+
+      if (outcome === 'not-git') {
+        ws.isGitRepo = false;
+        ws.repoKey = null;
+        ws.worktreeKey = null;
+        ws.dirtyFiles = [];
+        ws.modules = [];
+        ws.scanStale = false;
+        ws.lastScanError = null;
+        continue;
+      }
+
+      ws.isGitRepo = true;
       ws.repoKey = scan.repoKey;
+      ws.worktreeKey = scan.worktreeKey ?? ws.worktreeKey ?? ws.path;
       ws.branch = scan.branch ?? ws.branch;
       ws.dirtyFiles = scan.dirtyFiles;
       ws.modules = scan.modules;
+      ws.scanStale = false;
+      ws.lastScanError = null;
       if (scan.dirtyFiles.length > 0) {
         ws.lastActivityAt = now;
       }
@@ -615,11 +1010,19 @@ export class CollabStateMachine {
       }
     }
 
-    this.sourceHealth.gitScan = {
-      status: 'connected',
-      lastSuccessAt: now,
-      lastError: null
-    };
+    if (hadScanError) {
+      this.sourceHealth.gitScan = {
+        status: 'degraded',
+        lastSuccessAt: this.sourceHealth.gitScan.lastSuccessAt,
+        lastError: lastErrorMessage
+      };
+    } else {
+      this.sourceHealth.gitScan = {
+        status: 'connected',
+        lastSuccessAt: now,
+        lastError: null
+      };
+    }
 
     return this.emit(now);
   }
@@ -659,6 +1062,7 @@ export class CollabStateMachine {
 
   /**
    * Resolves a waiting/blocked approval gate for an agent (returns it to working or done).
+   * Strictly guards transition so only `waiting` / `blocked` agents transition; repeated calls are idempotent.
    */
   resolveGate(
     agentId: string,
@@ -667,7 +1071,9 @@ export class CollabStateMachine {
     resolutionLabel?: string
   ): CollabSnapshot {
     const agent = this.agents.get(agentId);
-    if (!agent) return this.getSnapshot(now);
+    if (!agent || (agent.state !== 'waiting' && agent.state !== 'blocked')) {
+      return this.getSnapshot(this.lastUpdatedAt);
+    }
 
     agent.state = nextState;
     agent.stateStartedAt = now;
@@ -676,7 +1082,8 @@ export class CollabStateMachine {
 
     const cursor = this.cursors.get(agentId);
     if (cursor) {
-      cursor.actionLabel = resolutionLabel ?? (nextState === 'done' ? '审批已通过，任务完成' : '审批已放行，继续执行中');
+      cursor.actionLabel =
+        resolutionLabel ?? (nextState === 'done' ? '审批已通过，任务完成' : '审批已放行，继续执行中');
       cursor.updatedAt = now;
     }
 
@@ -689,7 +1096,8 @@ export class CollabStateMachine {
   }
 
   /**
-   * Transitions agents whose heartbeat exceeded `agentTimeoutMs` to `disconnected`.
+   * Transitions agents whose heartbeat exceeded `agentTimeoutMs` to `disconnected`,
+   * and evicts expired or excess disconnected agents so long-running memory stays strictly bounded.
    */
   sweepTimeouts(now = Date.now()): CollabSnapshot {
     let changed = false;
@@ -711,6 +1119,10 @@ export class CollabStateMachine {
         });
         changed = true;
       }
+    }
+
+    if (this.pruneDisconnectedAgents(now)) {
+      changed = true;
     }
 
     const beforeHandoffs = this.handoffs.length;
@@ -740,6 +1152,7 @@ export class CollabStateMachine {
         changed = true;
       }
     }
+    this.unboundGates = [];
     this.sourceHealth.cli = {
       status: 'unavailable',
       lastSuccessAt: this.sourceHealth.cli.lastSuccessAt,
@@ -767,7 +1180,8 @@ export class CollabStateMachine {
       Array.from(this.workspaces.values()),
       Array.from(this.agents.values()),
       this.conflicts,
-      now
+      now,
+      Array.from(this.cursors.values())
     );
   }
 
@@ -791,6 +1205,9 @@ export class CollabStateMachine {
         waitingSince: agent.stateStartedAt,
         actionHint: agent.terminalId ? '点击跳回 Orca 终端拍板' : '点击定位到协作卡片'
       });
+    }
+    for (const unbound of this.unboundGates) {
+      gates.push({ ...unbound });
     }
     return gates.sort((a, b) => a.waitingSince - b.waitingSince);
   }
@@ -853,6 +1270,7 @@ export class CollabStateMachine {
     this.pruneHandoffs(now);
     return {
       version: this.version,
+      bootId: this.bootId,
       timestamp: now,
       mode: this.mode,
       sourceHealth: {

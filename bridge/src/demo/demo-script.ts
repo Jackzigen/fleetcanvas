@@ -154,8 +154,10 @@ function makeGitScan(
   return {
     workspaceId,
     workspacePath: `/workspace/acme-platform/.worktrees/${branch.replace('/', '-')}`,
+    status: 'ok',
     isGitRepo: true,
     repoKey: DEMO_REPO_KEY,
+    worktreeKey: `/workspace/acme-platform/.worktrees/${branch.replace('/', '-')}`,
     branch,
     dirtyFiles: files.map((f) => ({
       filePath: f.filePath,
@@ -172,14 +174,13 @@ function makeGitScan(
 
 /**
  * Builds the 30-second high-density Demo scenario:
- * - t=0s: 5 AI colleagues come online across 4 worktrees and start parallel editing
- * - t=3s: Real-time cursor glides & Git diffs appear
- * - t=6s: Codex crosses into `src/auth/middleware.ts` -> REAL FILE COLLISION RED ARC with Claude!
- * - t=10s: Antigravity spawns Subagent-Guard (handoff arc) and raises approval hand ("待我拍板")
- * - t=14s: Secondary collision on `src/billing/quota.ts` (10-agent mode adds 3 conflicts)
- * - t=18s: Gate approved -> Antigravity resumes; Codex resolves conflict on `middleware.ts`
- * - t=22s: Gemini Pro runs full E2E regression; conflicts cleared
- * - t=26s: All worktrees turn GREEN ("测试全绿") and agents wrap up
+ * - t=0s: 4 lead agents (9 in 10-agent mode) come online across worktrees and start parallel editing
+ * - t=3s: Claude enters `src/auth/middleware.ts`
+ * - t=6s: Codex crosses into `src/auth/middleware.ts` -> REAL FILE COLLISION RED ARC (3 collisions in 10-agent mode)
+ * - t=10s: Antigravity spawns Subagent-Guard (5th / 10th agent + handoff arc) and raises approval hand ("待我拍板")
+ * - t=15s: Gemini runs full E2E regression suite
+ * - t=19s: Gates approved (idempotent if already approved manually) -> Codex resolves conflict on `middleware.ts`
+ * - t=24s: All worktrees turn GREEN ("测试全绿") and all 5 (or 10) agents wrap up cleanly
  * - t=30s: Smooth cycle restart
  */
 export function buildDemoTimeline(agentCount: 5 | 10 = 5): DemoStep[] {
@@ -353,15 +354,43 @@ export function buildDemoTimeline(agentCount: 5 | 10 = 5): DemoStep[] {
           now
         );
 
-        sm.applyGitScan(
-          [
-            makeGitScan('wt-auth', 'feat/auth-jwt', [{ filePath: 'src/auth/jwt-session.ts', added: 38, removed: 12 }], now),
-            makeGitScan('wt-billing', 'feat/billing-webhook', [{ filePath: 'src/billing/stripe-hook.ts', added: 54, removed: 6 }], now),
-            makeGitScan('wt-ratelimit', 'fix/rate-limit', [{ filePath: 'src/middleware/token-bucket.ts', added: 29, removed: 14 }], now),
-            makeGitScan('wt-e2e', 'chore/e2e-suite', [{ filePath: 'tests/e2e/auth-billing.spec.ts', added: 18, removed: 2 }], now)
-          ],
-          now
-        );
+        const initialScans: GitWorkspaceScanResult[] = [
+          makeGitScan('wt-auth', 'feat/auth-jwt', [{ filePath: 'src/auth/jwt-session.ts', added: 38, removed: 12 }], now),
+          makeGitScan('wt-billing', 'feat/billing-webhook', [{ filePath: 'src/billing/stripe-hook.ts', added: 54, removed: 6 }], now),
+          makeGitScan('wt-ratelimit', 'fix/rate-limit', [{ filePath: 'src/middleware/token-bucket.ts', added: 29, removed: 14 }], now),
+          makeGitScan('wt-e2e', 'chore/e2e-suite', [{ filePath: 'tests/e2e/auth-billing.spec.ts', added: 18, removed: 2 }], now)
+        ];
+
+        if (agentCount === 10) {
+          const extraToolHooks: Array<[string, string, string, string]> = [
+            ['agent-cursor', 'cursor', 'wt-search', 'src/search/indexer.ts'],
+            ['agent-hermes', 'hermes', 'wt-ui', 'src/ui/BillingCard.tsx'],
+            ['agent-opencode', 'opencode', 'wt-auth', 'src/auth/jwt-session.ts'],
+            ['agent-copilot', 'copilot', 'wt-billing', 'src/billing/stripe-hook.ts'],
+            ['agent-kimi', 'kimi', 'wt-ratelimit', 'src/middleware/token-bucket.ts']
+          ];
+          for (const [agentId, agentKind, workspaceId, filePath] of extraToolHooks) {
+            sm.applyToolHook(
+              'before',
+              {
+                agentId,
+                agent: agentKind,
+                workspaceId,
+                terminalId: `term-${agentId}`,
+                tool: 'Edit',
+                input: { file_path: filePath },
+                lineDelta: { added: 16, removed: 3 }
+              },
+              now
+            );
+          }
+          initialScans.push(
+            makeGitScan('wt-search', 'feat/search-index', [{ filePath: 'src/search/indexer.ts', added: 47, removed: 9 }], now),
+            makeGitScan('wt-ui', 'feat/console-ui', [{ filePath: 'src/ui/BillingCard.tsx', added: 73, removed: 12 }], now)
+          );
+        }
+
+        sm.applyGitScan(initialScans, now);
       }
     },
     {
@@ -429,6 +458,32 @@ export function buildDemoTimeline(agentCount: 5 | 10 = 5): DemoStep[] {
         ];
 
         if (agentCount === 10) {
+          sm.applyToolHook(
+            'before',
+            {
+              agentId: 'agent-cursor',
+              agent: 'cursor',
+              workspaceId: 'wt-search',
+              terminalId: 'term-agent-cursor',
+              tool: 'Edit',
+              input: { file_path: 'src/middleware/token-bucket.ts' },
+              lineDelta: { added: 11, removed: 3 }
+            },
+            now
+          );
+          sm.applyToolHook(
+            'before',
+            {
+              agentId: 'agent-hermes',
+              agent: 'hermes',
+              workspaceId: 'wt-ui',
+              terminalId: 'term-agent-hermes',
+              tool: 'Edit',
+              input: { file_path: 'src/billing/stripe-hook.ts' },
+              lineDelta: { added: 8, removed: 2 }
+            },
+            now
+          );
           scans.push(
             makeGitScan(
               'wt-search',
@@ -584,6 +639,22 @@ export function buildDemoTimeline(agentCount: 5 | 10 = 5): DemoStep[] {
           { id: 'agent-gemini', workspaceId: 'wt-e2e', state: 'done' },
           now
         );
+
+        if (agentCount === 10) {
+          sm.setWorkspaceTestStatus('wt-search', 'passed', now, 'agent-cursor');
+          sm.setWorkspaceTestStatus('wt-ui', 'passed', now, 'agent-hermes');
+          const extraDone: Array<[string, string]> = [
+            ['agent-cursor', 'wt-search'],
+            ['agent-hermes', 'wt-ui'],
+            ['agent-opencode', 'wt-auth'],
+            ['agent-copilot', 'wt-billing'],
+            ['agent-kimi', 'wt-ratelimit']
+          ];
+          for (const [id, wsId] of extraDone) {
+            sm.setWorkspaceTestStatus(wsId, 'passed', now, id);
+            sm.applyAgentStatusChanged({ id, workspaceId: wsId, state: 'done' }, now);
+          }
+        }
       }
     }
   ];

@@ -17,6 +17,7 @@ export interface LineDelta {
 
 export interface GitFileChange {
   filePath: string;
+  renamedFrom?: string;
   statusCode: string;
   added: number;
   removed: number;
@@ -42,11 +43,14 @@ export interface WorkspaceNode {
   kind: 'worktree' | 'folder';
   hostId: string | null;
   repoKey: string | null;
+  worktreeKey?: string | null;
   isGitRepo: boolean;
   dirtyFiles: GitFileChange[];
   modules: string[];
   testStatus: TestBadgeStatus;
   lastActivityAt: number | null;
+  scanStale?: boolean;
+  lastScanError?: string | null;
 }
 
 export interface PresenceRecord {
@@ -62,6 +66,7 @@ export interface PresenceRecord {
   terminalId: string | null;
   paneKey: string | null;
   parentAgentId: string | null;
+  taskId?: string | null;
   taskTitle: string | null;
   stateStartedAt: number;
   lastSeenAt: number;
@@ -149,6 +154,7 @@ export interface CollabStats {
 
 export interface CollabSnapshot {
   version: number;
+  bootId?: string;
   timestamp: number;
   mode: BridgeMode;
   sourceHealth: {
@@ -179,6 +185,7 @@ export const ExternalAgentStateSchema = z
       case 'working':
       case 'running':
       case 'active':
+      case 'monitoring':
         return 'working';
       case 'blocked':
       case 'permission':
@@ -193,9 +200,10 @@ export const ExternalAgentStateSchema = z
         return 'done';
       case 'disconnected':
       case 'offline':
+      case 'unverifiable':
         return 'disconnected';
       default:
-        return 'done';
+        return 'disconnected';
     }
   });
 
@@ -293,6 +301,16 @@ export const HostAgentStatusChangedSchema = z
   })
   .passthrough();
 
+export const HostWorkspaceEventSchema = z
+  .object({
+    workspaceId: z.string().min(1).optional(),
+    workspaceListId: z.string().min(1).optional(),
+    kind: z.enum(['worktree', 'folder']).optional(),
+    path: z.string().optional(),
+    branch: z.string().optional()
+  })
+  .passthrough();
+
 export const HostToolHookSchema = z
   .object({
     agent: z.string().optional().default('agent'),
@@ -307,15 +325,39 @@ export const HostToolHookSchema = z
 
 // Tier 1B: Orca CLI --json lenient schemas (matches src/shared/worktree/catalog/runtime-worktree-contracts.ts)
 
+export const CliChildWorkViewSchema = z
+  .object({
+    id: z.string().min(1),
+    providerId: z.string().optional(),
+    kind: z.string().optional(),
+    name: z.string().optional(),
+    description: z.string().optional(),
+    agentType: z.string().optional(),
+    state: ExternalAgentStateSchema,
+    membership: z.string().optional(),
+    operation: z
+      .object({
+        toolName: z.string().optional(),
+        input: z.string().optional()
+      })
+      .passthrough()
+      .optional(),
+    parentChildWorkId: z.string().optional(),
+    firstObservedAt: z.number().optional(),
+    observedAt: z.number().optional()
+  })
+  .passthrough();
+
 export const CliWorktreeAgentRowSchema = z
   .object({
     paneKey: z.string().optional(),
     address: z.string().optional(),
-    orcaSessionId: z.string().optional(),
+    orcaSessionId: z.string().nullable().optional(),
     parentPaneKey: z.string().nullable().optional(),
     state: ExternalAgentStateSchema,
     agentType: z.string().nullable().optional(),
     prompt: z.string().optional(),
+    taskId: z.string().nullable().optional(),
     taskTitle: z.string().nullable().optional(),
     displayName: z.string().nullable().optional(),
     conversationName: z.string().optional(),
@@ -323,19 +365,28 @@ export const CliWorktreeAgentRowSchema = z
     toolInput: z.string().nullable().optional(),
     stateStartedAt: z.number().optional(),
     updatedAt: z.number().optional(),
-    subagents: z
-      .array(
-        z
-          .object({
-            id: z.string().optional(),
-            name: z.string().optional(),
-            title: z.string().optional(),
-            state: ExternalAgentStateSchema,
-            toolName: z.string().nullable().optional()
-          })
-          .passthrough()
-      )
-      .optional()
+    orchestration: z
+      .object({
+        taskId: z.string().optional(),
+        dispatchId: z.string().optional(),
+        taskTitle: z.string().optional(),
+        displayName: z.string().optional()
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
+    children: z.array(z.unknown()).optional(),
+    subagents: z.array(z.unknown()).optional()
+  })
+  .passthrough();
+
+export const CliSubagentLegacyRowSchema = z
+  .object({
+    id: z.string().optional(),
+    name: z.string().optional(),
+    title: z.string().optional(),
+    state: ExternalAgentStateSchema,
+    toolName: z.string().nullable().optional()
   })
   .passthrough();
 
@@ -353,7 +404,7 @@ export const CliWorktreePsRowSchema = z
     hostId: z.string().nullable().optional(),
     lastActivityAt: z.number().nullable().optional(),
     status: z.unknown().optional(),
-    agents: z.array(CliWorktreeAgentRowSchema).optional().default([])
+    agents: z.array(z.unknown()).optional().default([])
   })
   .passthrough();
 
@@ -362,11 +413,11 @@ export const CliWorktreePsEnvelopeSchema = z
     ok: z.boolean().optional(),
     result: z
       .object({
-        worktrees: z.array(CliWorktreePsRowSchema).optional().default([])
+        worktrees: z.array(z.unknown()).optional().default([])
       })
       .passthrough()
       .optional(),
-    worktrees: z.array(CliWorktreePsRowSchema).optional()
+    worktrees: z.array(z.unknown()).optional()
   })
   .passthrough();
 
@@ -388,7 +439,9 @@ export const CliGateRowSchema = z
   .object({
     id: z.string().optional(),
     taskId: z.string().optional(),
+    task_id: z.string().optional(),
     question: z.string().optional(),
+    options: z.unknown().optional(),
     status: z.string().optional(),
     createdAt: z.number().optional(),
     workerId: z.string().optional(),
@@ -401,11 +454,11 @@ export const CliGateListEnvelopeSchema = z
     ok: z.boolean().optional(),
     result: z
       .object({
-        gates: z.array(CliGateRowSchema).optional().default([])
+        gates: z.array(z.unknown()).optional().default([])
       })
       .passthrough()
       .optional(),
-    gates: z.array(CliGateRowSchema).optional()
+    gates: z.array(z.unknown()).optional()
   })
   .passthrough();
 

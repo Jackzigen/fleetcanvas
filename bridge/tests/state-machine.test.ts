@@ -300,6 +300,13 @@ describe('CollabStateMachine — 协作状态机跃迁单测', () => {
     const released = sm.resolveGate('a1', 'working', now + 5000);
     expect(released.gates).toHaveLength(0);
     expect(released.agents[0]?.state).toBe('working');
+
+    // Blocker 5: Repeated resolveGate on non-waiting/blocked agent is strictly idempotent
+    const versionAfterRelease = released.version;
+    const activitiesAfterRelease = released.activities.length;
+    const repeated = sm.resolveGate('a1', 'working', now + 6000);
+    expect(repeated.version).toBe(versionAfterRelease);
+    expect(repeated.activities.length).toBe(activitiesAfterRelease);
   });
 
   it('7. 心跳超时自动跃迁为 disconnected 并移除过期待办门控', () => {
@@ -523,7 +530,7 @@ describe('CollabStateMachine — 协作状态机跃迁单测', () => {
     });
     expect(agentParsed.success).toBe(true);
     if (agentParsed.success) {
-      expect(agentParsed.data.state).toBe('done');
+      expect(agentParsed.data.state).toBe('disconnected');
     }
 
     // Malformed / partial CLI JSON degrades cleanly without throwing
@@ -541,5 +548,62 @@ describe('CollabStateMachine — 协作状态机跃迁单测', () => {
     expect(cliPayload.workspaces).toHaveLength(1);
     expect(cliPayload.agents).toHaveLength(1);
     expect(cliPayload.agents[0]?.state).toBe('blocked');
+  });
+
+  it('13. Should-fix 2: 断连 Agent 按容量上限与过期时间自动回收，避免长跑泄漏', () => {
+    const sm = new CollabStateMachine({
+      mode: 'watch',
+      agentTimeoutMs: 5_000,
+      disconnectedTtlMs: 60_000,
+      maxDisconnectedAgents: 20
+    });
+    const base = 1_700_000_000_000;
+    const batch: PresenceRecord[] = [];
+    for (let i = 0; i < 100; i += 1) {
+      batch.push(makeAgent({ id: `sess-${i}`, name: `Agent ${i}`, lastSeenAt: base + i * 10 }));
+    }
+    sm.ingestAgents(batch, base);
+
+    // Timeout all 100 agents -> capped strictly at maxDisconnectedAgents (20)
+    const swept = sm.sweepTimeouts(base + 10_000);
+    expect(swept.agents.length).toBeLessThanOrEqual(20);
+    expect(swept.cursors.length).toBeLessThanOrEqual(20);
+
+    // After disconnectedTtlMs expires -> all disconnected records & cursors evicted
+    const expired = sm.sweepTimeouts(base + 80_000);
+    expect(expired.agents).toHaveLength(0);
+    expect(expired.cursors).toHaveLength(0);
+  });
+
+  it('14. Should-fix 8: 10 Agent 演示在 t=24s 全量收尾，提前手动放行不重复记录审批', () => {
+    const sm = new CollabStateMachine({ mode: 'demo' });
+    const runner = new DemoScriptRunner(sm, { agentCount: 10, loop: false });
+    let t = 1_700_000_000_000;
+
+    runner.restart(t);
+    runner.tick(12, (t += 12_000));
+    expect(sm.getSnapshot(t).gates.length).toBeGreaterThanOrEqual(2);
+
+    // Manually approve Agy early before t=19s
+    sm.resolveGate('agent-agy', 'working', t + 500, '手动提前放行');
+    const approvalsBefore19 = sm
+      .getSnapshot(t + 500)
+      .activities.filter((a) => a.message.includes('Agy 网关 审批已放行')).length;
+    expect(approvalsBefore19).toBe(1);
+
+    // Advance past t=19s -> no duplicate approval log for Agy
+    runner.tick(8, (t += 8_000));
+    const approvalsAfter19 = sm
+      .getSnapshot(t)
+      .activities.filter((a) => a.message.includes('Agy 网关 审批已放行')).length;
+    expect(approvalsAfter19).toBe(1);
+
+    // Advance to t=25s -> ALL 10 agents done & ALL 6 workspaces passed!
+    runner.tick(5, (t += 5_000));
+    const atDone = sm.getSnapshot(t);
+    expect(atDone.workspaces).toHaveLength(6);
+    expect(atDone.workspaces.every((w) => w.testStatus === 'passed')).toBe(true);
+    expect(atDone.agents).toHaveLength(10);
+    expect(atDone.stats.doneCount).toBe(10);
   });
 });

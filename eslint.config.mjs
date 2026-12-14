@@ -9,7 +9,8 @@ export default tseslint.config(
       '**/node_modules/**',
       '**/coverage/**',
       '**/.orca/**',
-      'orca-plugin/dist/**'
+      'orca-plugin/dist/**',
+      'release/**'
     ]
   },
   js.configs.recommended,

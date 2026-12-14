@@ -6,16 +6,15 @@
 
 ---
 
-## 15 秒演示预览
+## 30 秒交互演示
 
-> **[15 秒 16:9 高清演示动图占位 — `docs/assets/fleetcanvas-demo.gif`]**
->
-> *5 个 AI 同事在 4 个 Git Worktree 上并行开发 → 两位同事同时修改 `src/auth/middleware.ts` 瞬间拉出红色脉冲撞车告警线 → 审批举手浮现至右上角「待我拍板」浮岛 → 放行后测试全绿。*
->
-> 无需安装 Orca，一行命令立刻在本地体验 30 秒高密度剧本：
-> ```bash
-> npx fleetcanvas --demo
-> ```
+*5 个 AI 同事在 4 个 Git Worktree 上并行开发 → 两位同事同时修改 `src/auth/middleware.ts` 瞬间拉出红色脉冲撞车告警线 → 审批举手浮现至右上角「待我拍板」浮岛 → 放行后测试全绿。*
+
+无需安装 Orca，一行命令立刻在本地体验 30 秒高密度剧本：
+
+```bash
+npx fleetcanvas --demo
+```
 
 ---
 
@@ -31,9 +30,9 @@ FleetCanvas 采用 **亮色 Figma 多人协作画风** 解决以上问题：
 
 - **多人实时光标与气泡**：每个活跃 Agent（Claude Code / Codex / Antigravity / Gemini / 子代理）都是带专属色光标、头像、模型徽章、呼吸状态光环（`working` 绿 / `waiting` 黄 / `blocked` 红黄闪 / `done` 灰绿）与实时中文动作气泡（如 `正在改 auth.ts (+38 -12)`）的「在线同事」。
 - **多 Worktree 文件碰撞红警弧线**：后台每 2 秒自动比对同一 Git 仓库下所有活跃 Worktree 的修改文件集合，一旦交集非空，直接在冲突双方的光标之间拉出 **红色脉冲警告弧线 + 冲突文件名胶囊**，悬停查看完整文件清单。
-- **「待我拍板」浮岛 + 一键跳回终端**：任何 Agent 进入 `waiting / blocked` 时自动浮现到右上角浮岛；点击定位相机，再点直接通过 Orca Host API（`workspace.open` / `terminal.focus`）切回对应终端。
-- **C + D 双栖形态**：浏览器宽屏画布（`web/`）+ 极薄 Orca 右侧边栏伴生插件（`orca-plugin/`），共享同一套本地 Bridge（`bridge/`）。
-- **纯开源 · 零遥测 · 默认只读**：严格监听本机 `127.0.0.1`，不上传任何用户代码或指标，无付费墙。
+- **「待我拍板」浮岛 + 一键跳回终端**：任何 Agent 进入 `waiting / blocked`（或 Orca 编排门控待确认）时自动浮现到右上角浮岛；点击定位画布镜头，在 **Orca 伴生插件模式**下还可一键通过 Host API（`terminal.focus` / `workspace.open`）直接跳回对应终端。
+- **C + D 双栖形态**：浏览器宽屏画布（`web/`）+ 极薄 Orca 右侧边栏伴生插件（`orca-plugin/`，商店自包含发布目录位于 `release/orca-plugin/`），共享同一套本地 Bridge（`bridge/`）。
+- **纯开源 · 零遥测 · 本机同源安全**：v0.1.0 严格限制绑定回环地址（`127.0.0.1` / `localhost` / `::1`），默认仅同源访问（无通配 CORS）并校验 `Host` / `Origin` 与控制接口会话令牌，默认只读、不上传任何用户代码或指标、无付费墙。
 
 ---
 
@@ -85,6 +84,8 @@ npx fleetcanvas --demo
 npx fleetcanvas --watch --port 4321
 ```
 
+> **功能边界说明（独立 `--watch` vs. 伴生插件模式）：** 独立 CLI `--watch` 模式通过 `orca --json` 与本地 Git 扫描进行只读监控，点击同事卡片或待拍板项可平滑定位画布镜头；**一键跳回 Orca 桌面端终端（`terminal.focus` / `workspace.open`）仅在安装并启用 Orca 伴生插件后可用**。
+
 ### 3. 本地开发（Monorepo）
 
 ```bash
@@ -94,14 +95,14 @@ pnpm build
 # 启动 Bridge 演示模式（直接托管构建好的宽屏前端 + WS/SSE）
 pnpm --filter fleetcanvas start -- --demo --port 4321
 
-# 或同时开启 Vite 热更新前端开发
+# 或同时开启 Vite 热更新前端开发（开发脚本已显式放行本地 Vite Origin）
 pnpm --filter fleetcanvas dev:demo
 pnpm --filter @fleetcanvas/web dev
 ```
 
-### 4. 安装 Orca 伴生插件（`orca-plugin/`）
+### 4. 安装 Orca 伴生插件（`orca-plugin/` 与 `release/orca-plugin/`）
 
-商店安装标识：`jackzigen.fleetcanvas`（manifest `id: "fleetcanvas"`，Manifest v2，`trusted-worker` + 右侧边栏 `sandboxed-ui` 雷达面板）。
+商店安装标识：`jackzigen.fleetcanvas`（manifest `id: "fleetcanvas"`，Manifest v2，`trusted-worker` + 右侧边栏 `sandboxed-ui` 雷达面板，目录/商店发布路径 `release/orca-plugin`）。
 
 本地开发加载到 Orca Desktop：
 
@@ -109,6 +110,10 @@ pnpm --filter @fleetcanvas/web dev
 pnpm build
 orca plugin dev load ./orca-plugin
 ```
+
+> **首次加载授权提示：** 首次执行 `orca plugin dev load` 时，Orca 会弹出权限审阅确认框（声明的 `workspace:read`、`workspace:write`、`agent:read`、`settings:own` 及只读观察钩子 `agent.tool.before/after`），需在 Orca 中确认授权后才会激活侧边栏雷达与本地桥接服务。
+
+> **商店/目录发布包：** Orca 目录安装指向 Git 已提交的自包含目录 `release/orca-plugin/`（内含 `orca-plugin.json`、`panel.html`、未压缩可读 `dist/worker.mjs`、已构建的 `web/` 宽屏画布资源、`LICENSE` 及 `THIRD_PARTY_LICENSES.txt`）。
 
 ---
 

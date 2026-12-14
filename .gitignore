@@ -2,12 +2,16 @@
 node_modules/
 .pnpm-store/
 
-# Build outputs
-dist/
+# Workspace build outputs (release/orca-plugin/ is intentionally tracked for Orca catalog install)
+/bridge/dist/
+/bridge/README.md
+/bridge/LICENSE
+/web/dist/
+/orca-plugin/dist/
 build/
 *.tsbuildinfo
 
-# Keep bundled plugin worker checked out only when built locally; ignore dev artifacts
+# Orca local dev artifacts
 orca-plugin/.orca/
 
 # Test & coverage
@@ -20,9 +24,11 @@ npm-debug.log*
 pnpm-debug.log*
 .DS_Store
 Thumbs.db
+*.tgz
 
 # Editor & local env
 .vscode/
 .idea/
 .env
-.env.local
+.env.*
+!.env.example

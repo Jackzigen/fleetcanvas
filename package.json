@@ -16,11 +16,12 @@
   "scripts": {
     "dev:demo": "pnpm --filter fleetcanvas dev:demo",
     "dev:web": "pnpm --filter @fleetcanvas/web dev",
-    "build": "pnpm --filter fleetcanvas build && pnpm --filter @fleetcanvas/web build && pnpm --filter @fleetcanvas/orca-plugin build",
+    "build": "pnpm --filter fleetcanvas build && pnpm --filter @fleetcanvas/web build && pnpm --filter fleetcanvas sync:web && pnpm --filter @fleetcanvas/orca-plugin build",
     "typecheck": "pnpm -r typecheck",
     "lint": "pnpm -r lint",
     "test": "pnpm -r test",
-    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+    "verify": "pnpm lint && pnpm --filter fleetcanvas build && pnpm typecheck && pnpm test && pnpm build",
+    "verify:release": "node scripts/verify-orca-plugin-release.mjs && node scripts/verify-npm-tarball.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.22.0",

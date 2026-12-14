@@ -28,8 +28,8 @@
     ],
     "commands": [
       {
-        "id": "open-canvas",
-        "title": "FleetCanvas: 打开宽屏协作画布"
+        "id": "show-canvas-url",
+        "title": "FleetCanvas: 查看本地画布地址"
       }
     ],
     "events": [
@@ -48,8 +48,8 @@
         "text": "FleetCanvas",
         "icon": "layers",
         "tone": "neutral",
-        "tooltip": "打开 FleetCanvas 多人实时协作画布",
-        "command": "open-canvas"
+        "tooltip": "查看 FleetCanvas 本地画布地址（可在右侧边栏一键打开）",
+        "command": "show-canvas-url"
       }
     ],
     "settings": [

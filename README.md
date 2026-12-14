@@ -6,16 +6,15 @@
 
 ---
 
-## Demo (15s Preview)
+## Interactive 30-Second Preview
 
-> **[15s 16:9 Demo GIF / Video Placeholder — `docs/assets/fleetcanvas-demo.gif`]**
->
-> *5 AI teammates coding concurrently across 4 Git worktrees → two agents touch `src/auth/middleware.ts` and trigger a pulsing red collision arc → approval hand raises in the "Needs You" floating island → tests turn green.*
->
-> Try the interactive 30-second built-in simulation right now with one command:
-> ```bash
-> npx fleetcanvas --demo
-> ```
+*Watch 5 AI teammates code concurrently across 4 Git worktrees → two agents touch `src/auth/middleware.ts` and trigger a pulsing red collision arc → approval hands raise in the "Needs You" floating island → tests turn green.*
+
+Try the built-in interactive 30-second simulation right now with one command (no Orca installation required):
+
+```bash
+npx fleetcanvas --demo
+```
 
 ---
 
@@ -31,9 +30,9 @@ FleetCanvas brings **Figma-style multiplayer presence** to multi-agent engineeri
 
 - **Live Multiplayer Cursors**: Every active agent (Claude Code, Codex, Antigravity, Gemini, Subagents) appears as a color-coded cursor with avatar, model badge, breathing status halo (`working` / `waiting` / `blocked` / `done`), and live action bubble (`正在改 auth.ts (+38 -12)`).
 - **Real-Time Multi-Worktree Collision Detection**: Polls active Git worktrees every 2 seconds, resolves canonical repo roots, and draws a **pulsing crimson warning arc + conflict file capsule** between colliding agents.
-- **"Needs Your Decision" Floating Island**: Surfaces every `waiting` / `blocked` agent in the top-right island with one-click camera focus and direct jump back to the Orca terminal (`workspace.open` / `terminal.focus`).
-- **Dual-Mode (Web Canvas + Orca Companion Plugin)**: Wide-screen browser canvas (`web/`) paired with a lightweight Manifest v2 right-sidebar radar plugin (`orca-plugin/`) that shares the exact same local bridge (`bridge/`).
-- **100% Open Source & Zero Telemetry**: Strictly local (`127.0.0.1`), read-only by default, zero tracking, zero paywalls.
+- **"Needs Your Decision" Floating Island**: Surfaces every `waiting` / `blocked` agent (and unbound Orca orchestration gates) in the top-right island with one-click camera focus — and direct jump back to the Orca terminal (`workspace.open` / `terminal.focus`) when running with the **Orca Companion Plugin**.
+- **Dual-Mode (Web Canvas + Orca Companion Plugin)**: Wide-screen browser canvas (`web/`) paired with a lightweight Manifest v2 right-sidebar radar plugin (`orca-plugin/`, self-contained release bundle in `release/orca-plugin/`) that shares the exact same local bridge (`bridge/`).
+- **100% Open Source, Loopback-Only & Zero Telemetry**: Strictly binds loopback (`127.0.0.1` / `localhost` / `::1`) in v0.1.0, enforces same-origin Host/Origin validation (no wildcard CORS) and per-session token auth on control endpoints, read-only by default, zero tracking, zero paywalls.
 
 ---
 
@@ -89,6 +88,8 @@ Watch real Orca workspaces, active agents, and Git worktrees on your machine:
 npx fleetcanvas --watch --port 4321
 ```
 
+> **Feature Boundary (`--watch` vs. Companion Plugin):** Standalone `npx fleetcanvas --watch` runs in read-only monitoring mode over Orca CLI `--json` and local Git scanning; clicking an agent or gate focuses the canvas camera. **One-click jump back to the Orca desktop terminal (`terminal.focus` / `workspace.open`) is only available in Orca Companion Plugin mode**, where Orca's Host API v1 is active.
+
 ### 3. Local Development (Monorepo)
 
 ```bash
@@ -98,14 +99,14 @@ pnpm build
 # Start bridge in demo mode (serves built web canvas + WS/SSE)
 pnpm --filter fleetcanvas start -- --demo --port 4321
 
-# Or run Vite HMR frontend alongside bridge
+# Or run Vite HMR frontend alongside bridge (dev scripts allow local Vite origin)
 pnpm --filter fleetcanvas dev:demo
 pnpm --filter @fleetcanvas/web dev
 ```
 
-### 4. Orca Companion Plugin (`orca-plugin/`)
+### 4. Orca Companion Plugin (`orca-plugin/` & `release/orca-plugin/`)
 
-Install identity in Orca catalog: `jackzigen.fleetcanvas` (manifest `id: "fleetcanvas"`, Manifest v2, `trusted-worker` + isolated `sandboxed-ui` sidebar panel).
+Install identity in Orca catalog: `jackzigen.fleetcanvas` (manifest `id: "fleetcanvas"`, Manifest v2, `trusted-worker` + isolated `sandboxed-ui` sidebar panel, self-contained catalog directory `release/orca-plugin`).
 
 To load locally in Orca Desktop:
 
@@ -113,6 +114,10 @@ To load locally in Orca Desktop:
 pnpm build
 orca plugin dev load ./orca-plugin
 ```
+
+> **First-Time Permission Review:** On first load, Orca prompts you to review and approve the plugin's declared capabilities (`workspace:read`, `workspace:write` for terminal focus, `agent:read`, `settings:own`) and observational hooks (`agent.tool.before` / `agent.tool.after`). Approve the prompt in Orca to activate the sidebar radar and live bridge.
+
+> **Catalog / Store Distribution:** Orca catalog installs pin the committed subdirectory `release/orca-plugin/` (containing `orca-plugin.json`, `panel.html`, unminified `dist/worker.mjs`, bundled `web/` canvas assets, `LICENSE`, and `THIRD_PARTY_LICENSES.txt`).
 
 ---
 

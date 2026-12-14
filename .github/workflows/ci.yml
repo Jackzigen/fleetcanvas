@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Lint, Typecheck, Test & Build
+    name: Lint, Build Bridge, Typecheck, Test, Package & Release Smoke
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,17 +27,26 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile || pnpm install
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
 
       - name: Lint all packages
         run: pnpm lint
 
+      - name: Build bridge types & runtime before workspace typecheck/tests
+        run: pnpm --filter fleetcanvas build
+
       - name: Typecheck all packages
         run: pnpm typecheck
 
-      - name: Run unit & smoke tests
+      - name: Run unit & regression tests
         run: pnpm test
 
-      - name: Build bridge, web & orca-plugin
+      - name: Full build (bridge + web + npm assets + self-contained orca-plugin release)
         run: pnpm build
+
+      - name: Verify committed release/orca-plugin bundle & manifest compliance
+        run: node scripts/verify-orca-plugin-release.mjs --check-committed
+
+      - name: Pack npm tarball and run out-of-repo install smoke test
+        run: node scripts/verify-npm-tarball.mjs

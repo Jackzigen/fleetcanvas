@@ -1,3 +1,6 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   CollabStateMachine,
   FleetBridgeServer,
@@ -57,15 +60,46 @@ export interface CompactRadarSummary {
 }
 
 interface ActiveWorkerRuntime {
+  generation: number;
+  disposed: boolean;
   server: FleetBridgeServer;
   hostAdapter: HostApiAdapter;
   gitAdapter: GitScanAdapter;
   unsubscribe: () => void;
   disposables: OrcaDisposable[];
   throttleTimer: NodeJS.Timeout | null;
+  pendingSnapshot: CollabSnapshot | null;
 }
 
 let activeRuntime: ActiveWorkerRuntime | null = null;
+let lifecycleGeneration = 0;
+
+export function resolvePluginWebDist(baseUrl: string = import.meta.url): string | null {
+  try {
+    const currentDir = path.dirname(fileURLToPath(baseUrl));
+    const candidates = [
+      // Self-contained Orca release package (`release/orca-plugin/dist/worker.mjs` -> `../web`)
+      path.resolve(currentDir, '../web'),
+      // Colocated web directory
+      path.resolve(currentDir, 'web'),
+      // Monorepo local development (`orca-plugin/dist/worker.mjs` or `orca-plugin/src/worker.ts` -> `../../web/dist`)
+      path.resolve(currentDir, '../../web/dist')
+    ];
+    for (const dir of candidates) {
+      if (existsSync(path.join(dir, 'index.html'))) {
+        return dir;
+      }
+    }
+  } catch {
+    // Ignore when executed in a synthetic test URL environment
+  }
+  return null;
+}
+
+function isAddrInUseError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  return (error as NodeJS.ErrnoException).code === 'EADDRINUSE';
+}
 
 export function buildCompactSummary(
   snapshot: CollabSnapshot,
@@ -166,56 +200,95 @@ function updateStatusBar(orca: OrcaPluginWorkerApi, snapshot: CollabSnapshot): v
     });
 }
 
+async function disposeRuntime(rt: ActiveWorkerRuntime): Promise<void> {
+  rt.disposed = true;
+  if (rt.throttleTimer) {
+    clearTimeout(rt.throttleTimer);
+    rt.throttleTimer = null;
+  }
+  rt.pendingSnapshot = null;
+  rt.unsubscribe();
+  rt.gitAdapter.stop();
+  rt.hostAdapter.stop();
+  for (const d of rt.disposables) {
+    try {
+      d.dispose();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  await rt.server.stop();
+}
+
 /**
  * Orca Manifest v2 trusted-worker default export (`activate`).
  * Starts the local FleetCanvas bridge on 127.0.0.1, bridges Host API v1 events +
  * observational tool hooks + 2s Git worktree conflict scans, and feeds the sandboxed sidebar radar.
  */
 export default async function activate(orca: OrcaPluginWorkerApi): Promise<void> {
-  // Guard optional clean shutdown if reactivated in tests
   if (activeRuntime) {
     await deactivate();
   }
 
+  const gen = ++lifecycleGeneration;
   const { port, scanIntervalMs } = await readPluginSettings(orca);
+  if (gen !== lifecycleGeneration) return;
+
   const stateMachine = new CollabStateMachine({ mode: 'plugin' });
   const hostAdapter = new HostApiAdapter(orca, stateMachine, { pollIntervalMs: 3000 });
+  const staticDir = resolvePluginWebDist();
 
   const gitAdapter = new GitScanAdapter({
     intervalMs: scanIntervalMs,
     getWorkspaces: () => stateMachine.getWorkspacesForScan(),
-    onScanResults: (results) => {
-      stateMachine.applyGitScan(results);
+    onScanResults: (results, scanGeneration) => {
+      stateMachine.applyGitScan(results, Date.now(), { scanGeneration });
     },
     onError: (err) => {
       stateMachine.setAdapterHealth('gitScan', 'degraded', Date.now(), err.message);
     }
   });
 
-  const server = new FleetBridgeServer({
-    stateMachine,
-    port,
-    host: '127.0.0.1',
-    onFocusRequest: async (req: FocusRequest) => hostAdapter.focusTarget(req)
-  });
-
-  // Bind configured port; if already in use (e.g. standalone CLI running), bind an ephemeral port
-  let bound: { host: string; port: number; url: string };
-  try {
-    bound = await server.start();
-  } catch {
-    const fallbackServer = new FleetBridgeServer({
+  const makeServer = (bindPort: number) =>
+    new FleetBridgeServer({
       stateMachine,
-      port: 0,
+      port: bindPort,
       host: '127.0.0.1',
+      staticDir,
       onFocusRequest: async (req: FocusRequest) => hostAdapter.focusTarget(req)
     });
-    bound = await fallbackServer.start();
-    await startRuntime(orca, stateMachine, hostAdapter, gitAdapter, fallbackServer, bound.url);
+
+  let activeServer = makeServer(port);
+  let bound: { host: string; port: number; url: string };
+
+  try {
+    bound = await activeServer.start();
+  } catch (error) {
+    await activeServer.stop().catch(() => undefined);
+    if (isAddrInUseError(error) && port !== 0) {
+      orca.log?.(
+        `[FleetCanvas] Configured port ${port} is already in use (EADDRINUSE); falling back to an ephemeral loopback port.`
+      );
+      activeServer = makeServer(0);
+      try {
+        bound = await activeServer.start();
+      } catch (fallbackErr) {
+        await activeServer.stop().catch(() => undefined);
+        throw fallbackErr;
+      }
+    } else {
+      const msg = error instanceof Error ? error.message : String(error);
+      orca.log?.(`[FleetCanvas] Failed to start local bridge: ${msg}`);
+      throw error;
+    }
+  }
+
+  if (gen !== lifecycleGeneration) {
+    await activeServer.stop().catch(() => undefined);
     return;
   }
 
-  await startRuntime(orca, stateMachine, hostAdapter, gitAdapter, server, bound.url);
+  await startRuntime(orca, stateMachine, hostAdapter, gitAdapter, activeServer, bound.url, gen);
 }
 
 async function startRuntime(
@@ -224,7 +297,8 @@ async function startRuntime(
   hostAdapter: HostApiAdapter,
   gitAdapter: GitScanAdapter,
   server: FleetBridgeServer,
-  canvasUrl: string
+  canvasUrl: string,
+  generation: number
 ): Promise<void> {
   const disposables: OrcaDisposable[] = [];
 
@@ -248,16 +322,25 @@ async function startRuntime(
   );
 
   disposables.push(
-    orca.commands.register('open-canvas', async () => {
-      return `FleetCanvas 宽屏协作画布已就绪：${canvasUrl}`;
+    orca.commands.register('show-canvas-url', async () => {
+      return `FleetCanvas 本地画布地址：${canvasUrl}（可在右侧边栏点击「打开宽屏协作画布」直达）`;
     })
   );
 
-  // Throttle panel posts well below Orca's 200 posts / 10s rate budget
-  let throttleTimer: NodeJS.Timeout | null = null;
-  let pendingSnapshot: CollabSnapshot | null = null;
+  const runtime: ActiveWorkerRuntime = {
+    generation,
+    disposed: false,
+    server,
+    hostAdapter,
+    gitAdapter,
+    unsubscribe: () => undefined,
+    disposables,
+    throttleTimer: null,
+    pendingSnapshot: null
+  };
 
   const flushUpdate = (snap: CollabSnapshot) => {
+    if (runtime.disposed || generation !== lifecycleGeneration) return;
     try {
       orca.panels.post('fleet.update', buildCompactSummary(snap, canvasUrl));
     } catch {
@@ -266,52 +349,44 @@ async function startRuntime(
     updateStatusBar(orca, snap);
   };
 
-  const unsubscribe = stateMachine.subscribe((snap) => {
-    pendingSnapshot = snap;
-    if (throttleTimer) return;
-    throttleTimer = setTimeout(() => {
-      throttleTimer = null;
-      if (pendingSnapshot) {
-        const toSend = pendingSnapshot;
-        pendingSnapshot = null;
+  // Throttle panel posts well below Orca's 200 posts / 10s rate budget using shared runtime state
+  runtime.unsubscribe = stateMachine.subscribe((snap) => {
+    if (runtime.disposed) return;
+    runtime.pendingSnapshot = snap;
+    if (runtime.throttleTimer) return;
+    runtime.throttleTimer = setTimeout(() => {
+      runtime.throttleTimer = null;
+      if (runtime.disposed || generation !== lifecycleGeneration) return;
+      if (runtime.pendingSnapshot) {
+        const toSend = runtime.pendingSnapshot;
+        runtime.pendingSnapshot = null;
         flushUpdate(toSend);
       }
     }, 250);
-    throttleTimer.unref?.();
+    runtime.throttleTimer.unref?.();
   });
 
-  activeRuntime = {
-    server,
-    hostAdapter,
-    gitAdapter,
-    unsubscribe,
-    disposables,
-    throttleTimer
-  };
+  activeRuntime = runtime;
 
   await hostAdapter.start();
+
+  if (runtime.disposed || generation !== lifecycleGeneration) {
+    if (activeRuntime === runtime) {
+      activeRuntime = null;
+    }
+    await disposeRuntime(runtime);
+    return;
+  }
+
   gitAdapter.start();
   updateStatusBar(orca, stateMachine.getSnapshot());
   orca.log?.(`[FleetCanvas] Bridge started at ${canvasUrl}`);
 }
 
 export async function deactivate(): Promise<void> {
+  lifecycleGeneration += 1;
   const rt = activeRuntime;
   activeRuntime = null;
   if (!rt) return;
-
-  if (rt.throttleTimer) {
-    clearTimeout(rt.throttleTimer);
-  }
-  rt.unsubscribe();
-  rt.gitAdapter.stop();
-  rt.hostAdapter.stop();
-  for (const d of rt.disposables) {
-    try {
-      d.dispose();
-    } catch {
-      // Ignore cleanup errors
-    }
-  }
-  await rt.server.stop();
+  await disposeRuntime(rt);
 }

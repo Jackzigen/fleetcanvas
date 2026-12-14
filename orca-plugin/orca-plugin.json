@@ -1,0 +1,82 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "fleetcanvas",
+  "name": "FleetCanvas",
+  "version": "0.1.0",
+  "description": "Figma-style real-time multiplayer canvas for Orca agents with live multi-worktree file collision alerts and one-click terminal focus.",
+  "author": {
+    "name": "Jackzigen",
+    "url": "https://github.com/Jackzigen"
+  },
+  "repository": "https://github.com/Jackzigen/fleetcanvas",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "dist/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "radar",
+        "title": "FleetCanvas",
+        "icon": "layers",
+        "entry": "panel.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-canvas",
+        "title": "FleetCanvas: 打开宽屏协作画布"
+      }
+    ],
+    "events": [
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" }
+    ],
+    "hooks": [
+      { "event": "agent.tool.before", "onError": "pass" },
+      { "event": "agent.tool.after", "onError": "pass" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "fleet-status",
+        "text": "FleetCanvas",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "打开 FleetCanvas 多人实时协作画布",
+        "command": "open-canvas"
+      }
+    ],
+    "settings": [
+      {
+        "key": "bridgePort",
+        "title": "本地画布服务端口",
+        "description": "FleetCanvas 本地桥接 HTTP/WebSocket 监听端口（仅绑定 127.0.0.1，默认 4321）。",
+        "type": "integer",
+        "default": 4321,
+        "minimum": 1024,
+        "maximum": 65535
+      },
+      {
+        "key": "scanIntervalMs",
+        "title": "文件碰撞扫描间隔（毫秒）",
+        "description": "跨 Worktree Git 状态比对周期（默认 2000 毫秒）。",
+        "type": "integer",
+        "default": 2000,
+        "minimum": 1000,
+        "maximum": 30000
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "settings:own" }
+  ]
+}

@@ -1,0 +1,7 @@
+packages:
+  - "bridge"
+  - "web"
+  - "orca-plugin"
+
+allowBuilds:
+  esbuild: true

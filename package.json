@@ -1,0 +1,33 @@
+{
+  "name": "fleetcanvas-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Figma-style real-time multiplayer collaboration canvas and Orca companion plugin for concurrent AI agents",
+  "license": "MIT",
+  "packageManager": "pnpm@12.26.0",
+  "workspaces": [
+    "bridge",
+    "web",
+    "orca-plugin"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev:demo": "pnpm --filter fleetcanvas dev:demo",
+    "dev:web": "pnpm --filter @fleetcanvas/web dev",
+    "build": "pnpm --filter fleetcanvas build && pnpm --filter @fleetcanvas/web build && pnpm --filter @fleetcanvas/orca-plugin build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm -r lint",
+    "test": "pnpm -r test",
+    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "eslint": "^9.22.0",
+    "globals": "^16.0.0",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vitest": "^3.0.9"
+  }
+}

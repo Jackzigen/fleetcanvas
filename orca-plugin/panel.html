@@ -1,0 +1,484 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FleetCanvas 协作雷达</title>
+    <style>
+      :root {
+        --fc-bg: var(--orca-background, #f8fafc);
+        --fc-card: var(--orca-card, #ffffff);
+        --fc-fg: var(--orca-foreground, #0f172a);
+        --fc-muted: var(--orca-muted-foreground, #64748b);
+        --fc-border: var(--orca-border, #e2e8f0);
+        --fc-primary: var(--orca-primary, #2563eb);
+        --fc-danger-bg: #fef2f2;
+        --fc-danger-border: #fecaca;
+        --fc-danger-fg: #b91c1c;
+        --fc-warn-bg: #fffbeb;
+        --fc-warn-border: #fde68a;
+        --fc-warn-fg: #92400e;
+      }
+
+      html.dark {
+        --fc-card: var(--orca-card, #18181b);
+        --fc-danger-bg: rgba(239, 68, 68, 0.14);
+        --fc-danger-border: rgba(239, 68, 68, 0.35);
+        --fc-danger-fg: #fca5a5;
+        --fc-warn-bg: rgba(245, 158, 11, 0.14);
+        --fc-warn-border: rgba(245, 158, 11, 0.35);
+        --fc-warn-fg: #fcd34d;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 12px;
+        background: var(--fc-bg);
+        color: var(--fc-fg);
+        font-family:
+          -apple-system,
+          BlinkMacSystemFont,
+          "PingFang SC",
+          "Hiragino Sans GB",
+          "Microsoft YaHei",
+          system-ui,
+          sans-serif;
+        font-size: 12.5px;
+        line-height: 1.45;
+      }
+
+      .hero-btn {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 9px 12px;
+        border: 0;
+        border-radius: 10px;
+        background: #2563eb;
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+        transition: opacity 0.15s ease, transform 0.15s ease;
+      }
+
+      .hero-btn:hover {
+        opacity: 0.94;
+      }
+
+      .hero-btn:active {
+        transform: scale(0.99);
+      }
+
+      .sub-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin: 8px 0 12px;
+        font-size: 11px;
+        color: var(--fc-muted);
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--fc-border);
+        background: var(--fc-card);
+        font-size: 11px;
+        font-weight: 600;
+      }
+
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        display: inline-block;
+      }
+
+      .section-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin: 12px 0 6px;
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--fc-muted);
+      }
+
+      .alert-banner {
+        border: 1px solid var(--fc-danger-border);
+        background: var(--fc-danger-bg);
+        color: var(--fc-danger-fg);
+        border-radius: 10px;
+        padding: 9px 10px;
+        margin-bottom: 10px;
+      }
+
+      .alert-title {
+        font-weight: 700;
+        font-size: 12px;
+        margin-bottom: 4px;
+      }
+
+      .alert-file {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        word-break: break-all;
+        opacity: 0.92;
+      }
+
+      .gate-card {
+        border: 1px solid var(--fc-warn-border);
+        background: var(--fc-warn-bg);
+        color: var(--fc-warn-fg);
+        border-radius: 10px;
+        padding: 8px 10px;
+        margin-bottom: 6px;
+        cursor: pointer;
+      }
+
+      .agent-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .agent-card {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 8px 10px;
+        border: 1px solid var(--fc-border);
+        background: var(--fc-card);
+        border-radius: 10px;
+        cursor: pointer;
+        transition: border-color 0.15s ease;
+      }
+
+      .agent-card:hover {
+        border-color: #3b82f6;
+      }
+
+      .avatar {
+        width: 24px;
+        height: 24px;
+        border-radius: 999px;
+        color: #fff;
+        font-size: 10px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        margin-top: 1px;
+      }
+
+      .agent-meta {
+        min-width: 0;
+        flex: 1;
+      }
+
+      .agent-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+
+      .agent-name {
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .state-tag {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        flex-shrink: 0;
+      }
+
+      .state-working {
+        background: rgba(16, 185, 129, 0.15);
+        color: #059669;
+      }
+
+      .state-waiting,
+      .state-blocked {
+        background: rgba(245, 158, 11, 0.2);
+        color: #b45309;
+      }
+
+      .state-done,
+      .state-disconnected {
+        background: rgba(100, 116, 139, 0.15);
+        color: #64748b;
+      }
+
+      .agent-action {
+        margin-top: 2px;
+        font-size: 11px;
+        color: var(--fc-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .empty {
+        border: 1px dashed var(--fc-border);
+        border-radius: 10px;
+        padding: 14px 10px;
+        text-align: center;
+        color: var(--fc-muted);
+        font-size: 11.5px;
+      }
+
+      .link-btn {
+        background: transparent;
+        border: 0;
+        color: var(--fc-primary);
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        padding: 0;
+      }
+
+      .footer-note {
+        margin-top: 12px;
+        font-size: 11px;
+        color: var(--fc-muted);
+        word-break: break-all;
+      }
+    </style>
+  </head>
+  <body>
+    <button id="open-canvas-btn" class="hero-btn" type="button">
+      打开宽屏协作画布 ↗
+    </button>
+
+    <div class="sub-row">
+      <span class="pill" id="radar-status">
+        <span class="dot" id="radar-dot" style="background: #10b981"></span>
+        <span id="radar-status-text">正在同步...</span>
+      </span>
+      <button id="refresh-btn" class="link-btn" type="button">刷新</button>
+    </div>
+
+    <div id="conflict-box"></div>
+    <div id="gate-box"></div>
+
+    <div class="section-title">
+      <span>在线 AI 同事</span>
+      <span id="agent-count">0</span>
+    </div>
+    <div id="agent-list" class="agent-list"></div>
+
+    <div class="footer-note" id="bridge-info">本地服务：127.0.0.1</div>
+
+    <script>
+      'use strict';
+
+      // Sandboxed frame: zero network access; talks exclusively to our trusted worker via window.orca.plugin.
+      var canvasUrl = 'http://127.0.0.1:4321';
+      var openBtn = document.getElementById('open-canvas-btn');
+      var refreshBtn = document.getElementById('refresh-btn');
+      var statusDot = document.getElementById('radar-dot');
+      var statusText = document.getElementById('radar-status-text');
+      var conflictBox = document.getElementById('conflict-box');
+      var gateBox = document.getElementById('gate-box');
+      var agentCountEl = document.getElementById('agent-count');
+      var agentListEl = document.getElementById('agent-list');
+      var bridgeInfoEl = document.getElementById('bridge-info');
+
+      var STATE_LABELS = {
+        working: '开发中',
+        waiting: '举手等待',
+        blocked: '卡审批',
+        done: '已完成',
+        disconnected: '已断连'
+      };
+
+      function clearEl(el) {
+        while (el.firstChild) el.removeChild(el.firstChild);
+      }
+
+      function focusAgent(workspaceId, terminalId) {
+        if (!window.orca || !window.orca.plugin) return;
+        window.orca.plugin
+          .request('fleet.focus', {
+            workspaceId: workspaceId || null,
+            terminalId: terminalId || null
+          })
+          .catch(function (err) {
+            statusText.textContent = '跳转失败：' + (err && err.message ? err.message : '未知错误');
+          });
+      }
+
+      function renderSummary(data) {
+        if (!data) return;
+        if (data.canvasUrl) {
+          canvasUrl = data.canvasUrl;
+          bridgeInfoEl.textContent = '本地宽屏画布：' + canvasUrl + '（零遥测 · 仅本机）';
+        }
+
+        var conflicts = Array.isArray(data.conflicts) ? data.conflicts : [];
+        var gates = Array.isArray(data.gates) ? data.gates : [];
+        var agents = Array.isArray(data.agents) ? data.agents : [];
+
+        if (conflicts.length > 0) {
+          statusDot.style.background = '#ef4444';
+          statusText.textContent = '发现 ' + conflicts.length + ' 处文件碰撞';
+        } else if (gates.length > 0) {
+          statusDot.style.background = '#f59e0b';
+          statusText.textContent = gates.length + ' 位同事等你拍板';
+        } else {
+          statusDot.style.background = '#10b981';
+          statusText.textContent = agents.length > 0 ? '协作顺畅' : '等待同事上线';
+        }
+
+        // Render conflict warning bar
+        clearEl(conflictBox);
+        if (conflicts.length > 0) {
+          var banner = document.createElement('div');
+          banner.className = 'alert-banner';
+          var title = document.createElement('div');
+          title.className = 'alert-title';
+          title.textContent = '⚠️ 文件碰撞预警（' + conflicts.length + '）';
+          banner.appendChild(title);
+
+          conflicts.slice(0, 4).forEach(function (c) {
+            var line = document.createElement('div');
+            line.className = 'alert-file';
+            var who = Array.isArray(c.agentNames) ? c.agentNames.join(' × ') : '';
+            line.textContent = c.filePath + (who ? ' · ' + who : '');
+            banner.appendChild(line);
+          });
+          conflictBox.appendChild(banner);
+        }
+
+        // Render gates ("待我拍板")
+        clearEl(gateBox);
+        if (gates.length > 0) {
+          var gateHead = document.createElement('div');
+          gateHead.className = 'section-title';
+          gateHead.textContent = '待我拍板（点击直跳终端）';
+          gateBox.appendChild(gateHead);
+
+          gates.forEach(function (g) {
+            var card = document.createElement('div');
+            card.className = 'gate-card';
+            card.addEventListener('click', function () {
+              focusAgent(g.workspaceId, g.terminalId);
+            });
+            var name = document.createElement('div');
+            name.style.fontWeight = '700';
+            name.textContent = '✋ ' + g.agentName + (g.branch ? ' · ' + g.branch : '');
+            var reason = document.createElement('div');
+            reason.style.fontSize = '11px';
+            reason.style.marginTop = '2px';
+            reason.textContent = g.reason || '等待你的确认';
+            card.appendChild(name);
+            card.appendChild(reason);
+            gateBox.appendChild(card);
+          });
+        }
+
+        // Render online colleagues list
+        agentCountEl.textContent = String(agents.length);
+        clearEl(agentListEl);
+
+        if (agents.length === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'empty';
+          empty.textContent = '当前暂无活跃 AI 同事。点上方按钮可在宽屏画布体验 30 秒协作演示。';
+          agentListEl.appendChild(empty);
+          return;
+        }
+
+        agents.forEach(function (a) {
+          var row = document.createElement('div');
+          row.className = 'agent-card';
+          row.addEventListener('click', function () {
+            focusAgent(a.workspaceId, a.terminalId);
+          });
+
+          var avatar = document.createElement('div');
+          avatar.className = 'avatar';
+          avatar.style.background = a.color || '#2563eb';
+          avatar.textContent = a.avatarLabel || 'AI';
+
+          var meta = document.createElement('div');
+          meta.className = 'agent-meta';
+
+          var head = document.createElement('div');
+          head.className = 'agent-head';
+
+          var name = document.createElement('span');
+          name.className = 'agent-name';
+          name.textContent = a.name + ' · ' + (a.modelBadge || 'Agent');
+
+          var tag = document.createElement('span');
+          tag.className = 'state-tag state-' + (a.state || 'done');
+          tag.textContent = STATE_LABELS[a.state] || '在线';
+
+          head.appendChild(name);
+          head.appendChild(tag);
+
+          var action = document.createElement('div');
+          action.className = 'agent-action';
+          action.textContent = a.actionLabel || '协作开发中';
+
+          meta.appendChild(head);
+          meta.appendChild(action);
+
+          row.appendChild(avatar);
+          row.appendChild(meta);
+          agentListEl.appendChild(row);
+        });
+      }
+
+      function fetchSummary() {
+        if (!window.orca || !window.orca.plugin) {
+          statusText.textContent = '请在 Orca 侧边栏中打开';
+          return;
+        }
+        window.orca.plugin
+          .request('fleet.summary', {})
+          .then(renderSummary)
+          .catch(function (err) {
+            statusText.textContent = '桥接未就绪：' + (err && err.code ? err.code : '请稍后重试');
+          });
+      }
+
+      openBtn.addEventListener('click', function () {
+        if (window.orca && window.orca.shell && window.orca.host && window.orca.host.has('shell.openExternal')) {
+          window.orca.shell.openExternal(canvasUrl).catch(function () {
+            statusText.textContent = '请手动在浏览器打开：' + canvasUrl;
+          });
+        } else {
+          statusText.textContent = '请在浏览器打开：' + canvasUrl;
+        }
+      });
+
+      refreshBtn.addEventListener('click', fetchSummary);
+
+      if (window.orca && window.orca.plugin) {
+        window.orca.plugin.on('fleet.update', renderSummary);
+      }
+
+      fetchSummary();
+    </script>
+  </body>
+</html>

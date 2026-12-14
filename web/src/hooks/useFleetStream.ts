@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { buildLocalDemoSnapshot, type LocalDemoState } from '../demo/local-demo';
-import type { CollabSnapshot } from '../types';
+import { isValidCollabSnapshot, type CollabSnapshot } from '../types';
 
 export type ConnectionKind = 'ws' | 'sse' | 'local-demo' | 'reconnecting';
 
@@ -31,17 +31,39 @@ function isStaticDemoRequested(): boolean {
   return false;
 }
 
+/**
+ * Strictly same-origin bridge endpoint (no arbitrary `?bridge=` override in v0.1.0).
+ */
 function resolveBridgeOrigin(): string {
   if (typeof window === 'undefined') return 'http://127.0.0.1:4321';
-  const params = new URLSearchParams(window.location.search);
-  const override = params.get('bridge');
-  if (override) return override.replace(/\/+$/, '');
   return window.location.origin;
 }
 
+function readEmbeddedSessionToken(): string | null {
+  if (typeof document === 'undefined') return null;
+  const meta = document.querySelector('meta[name="fleetcanvas-token"]');
+  const content = meta?.getAttribute('content')?.trim();
+  return content ? content : null;
+}
+
+function parseFocusResult(raw: unknown): FocusActionResult {
+  if (typeof raw === 'object' && raw !== null) {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.focused === 'boolean' && typeof rec.via === 'string') {
+      return {
+        focused: rec.focused,
+        via: rec.via,
+        reason: typeof rec.reason === 'string' ? rec.reason : undefined
+      };
+    }
+  }
+  return { focused: false, via: 'none', reason: '本地桥接服务返回了无法解析的跳转响应' };
+}
+
 /**
- * Connects the Figma canvas to local FleetCanvas Bridge via WebSocket (with auto-reconnect
- * & SSE fallback), or runs the zero-backend static Demo Engine when `?demo=1` is active.
+ * Connects the Figma canvas to local FleetCanvas Bridge via WebSocket (with auto-reconnect,
+ * generation/version monotonicity guards, runtime schema validation & SSE fallback),
+ * or runs the zero-backend static Demo Engine when `?demo=1` is active.
  */
 export function useFleetStream(): UseFleetStreamResult {
   const staticOnly = isStaticDemoRequested();
@@ -54,6 +76,8 @@ export function useFleetStream(): UseFleetStreamResult {
     approvedIds: new Set<string>()
   });
 
+  const sessionTokenRef = useRef<string | null>(readEmbeddedSessionToken());
+
   const [useLocalDemo, setUseLocalDemo] = useState<boolean>(staticOnly);
   const [demoPaused, setDemoPaused] = useState<boolean>(false);
   const [demoAgentCount, setDemoAgentCountState] = useState<5 | 10>(5);
@@ -63,6 +87,35 @@ export function useFleetStream(): UseFleetStreamResult {
   const [snapshot, setSnapshot] = useState<CollabSnapshot>(() =>
     buildLocalDemoSnapshot(localDemoRef.current)
   );
+
+  const ensureSessionToken = useCallback(async (): Promise<string | null> => {
+    if (sessionTokenRef.current) return sessionTokenRef.current;
+    const embedded = readEmbeddedSessionToken();
+    if (embedded) {
+      sessionTokenRef.current = embedded;
+      return embedded;
+    }
+    try {
+      const origin = resolveBridgeOrigin();
+      const res = await fetch(`${origin}/api/session`, { cache: 'no-store' });
+      if (!res.ok) return null;
+      const body: unknown = await res.json();
+      if (
+        typeof body === 'object' &&
+        body !== null &&
+        typeof (body as Record<string, unknown>).token === 'string'
+      ) {
+        const tok = ((body as Record<string, unknown>).token as string).trim();
+        if (tok) {
+          sessionTokenRef.current = tok;
+          return tok;
+        }
+      }
+    } catch {
+      // Ignore network errors while bridge is unavailable
+    }
+    return null;
+  }, []);
 
   // Local client-side 30s demo engine (pure static mode or offline fallback)
   useEffect(() => {
@@ -83,7 +136,7 @@ export function useFleetStream(): UseFleetStreamResult {
     return () => window.clearInterval(timer);
   }, [useLocalDemo]);
 
-  // Live Bridge connection: WebSocket with exponential backoff + SSE fallback
+  // Live Bridge connection: WebSocket with exponential backoff + SSE fallback + race protection
   useEffect(() => {
     if (useLocalDemo) return;
 
@@ -93,12 +146,60 @@ export function useFleetStream(): UseFleetStreamResult {
     let reconnectTimer: number | null = null;
     let wsFailureCount = 0;
     let backoffMs = 800;
+    let streamGeneration = 0;
+    let lastAppliedVersion = -1;
+    let lastBootId: string | null = null;
+    let hasReceivedLiveStreamSnapshot = false;
+    const httpAbortController = new AbortController();
 
     const origin = resolveBridgeOrigin();
     const wsUrl = `${origin.replace(/^http/, 'ws')}/ws`;
     const sseUrl = `${origin}/events`;
 
+    const acceptSnapshot = (
+      candidate: unknown,
+      source: 'http' | 'ws' | 'sse',
+      allowRestartReset: boolean
+    ): boolean => {
+      if (!isValidCollabSnapshot(candidate)) {
+        return false;
+      }
+
+      if (candidate.bootId) {
+        if (lastBootId !== null && candidate.bootId !== lastBootId) {
+          // Bridge process restarted -> clear cached token and accept fresh version sequence
+          lastBootId = candidate.bootId;
+          lastAppliedVersion = -1;
+          sessionTokenRef.current = null;
+        } else if (lastBootId === null) {
+          lastBootId = candidate.bootId;
+        }
+      } else if (allowRestartReset && candidate.version < lastAppliedVersion) {
+        // Legacy bridge without bootId restarted on a brand-new connection
+        lastAppliedVersion = -1;
+      }
+
+      if (source === 'http') {
+        if (hasReceivedLiveStreamSnapshot && candidate.version <= lastAppliedVersion) {
+          return false;
+        }
+        if (candidate.version <= lastAppliedVersion) {
+          return false;
+        }
+      } else {
+        if (candidate.version < lastAppliedVersion) {
+          return false;
+        }
+        hasReceivedLiveStreamSnapshot = true;
+      }
+
+      lastAppliedVersion = candidate.version;
+      setSnapshot(candidate);
+      return true;
+    };
+
     const cleanupStreams = () => {
+      streamGeneration += 1;
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -119,91 +220,120 @@ export function useFleetStream(): UseFleetStreamResult {
 
     const connectSse = () => {
       if (disposed || typeof EventSource === 'undefined') return;
+      const gen = ++streamGeneration;
+      let gotSnapshotThisConn = false;
       setConnection('reconnecting');
-      sse = new EventSource(sseUrl);
-      sse.addEventListener('snapshot', (ev: MessageEvent) => {
-        if (disposed) return;
+
+      const nextSse = new EventSource(sseUrl);
+      sse = nextSse;
+
+      nextSse.addEventListener('snapshot', (ev: MessageEvent) => {
+        if (disposed || gen !== streamGeneration) return;
         try {
-          const parsed = JSON.parse(String(ev.data)) as CollabSnapshot;
-          setSnapshot(parsed);
-          setConnection('sse');
-          backoffMs = 800;
+          const parsed: unknown = JSON.parse(String(ev.data));
+          if (acceptSnapshot(parsed, 'sse', !gotSnapshotThisConn)) {
+            gotSnapshotThisConn = true;
+            wsFailureCount = 0;
+            backoffMs = 800;
+            setConnection('sse');
+          }
         } catch {
-          // Ignore malformed SSE frame
+          // Ignore malformed SSE frame and preserve last valid snapshot
         }
       });
-      sse.onerror = () => {
-        if (disposed) return;
-        sse?.close();
-        sse = null;
+
+      nextSse.onerror = () => {
+        if (disposed || gen !== streamGeneration) return;
+        nextSse.close();
+        if (sse === nextSse) sse = null;
         setConnection('reconnecting');
+        const delay = backoffMs;
+        backoffMs = Math.min(Math.round(backoffMs * 1.6), 8000);
         reconnectTimer = window.setTimeout(() => {
-          connectWs();
-        }, backoffMs);
-        backoffMs = Math.min(backoffMs * 1.6, 8000);
+          if (!disposed && gen === streamGeneration) {
+            connectWs();
+          }
+        }, delay);
       };
     };
 
     const connectWs = () => {
       if (disposed) return;
+      const gen = ++streamGeneration;
+      let gotSnapshotThisConn = false;
       setConnection('reconnecting');
+
+      let nextWs: WebSocket;
       try {
-        ws = new WebSocket(wsUrl);
+        nextWs = new WebSocket(wsUrl);
       } catch {
         connectSse();
         return;
       }
+      ws = nextWs;
 
-      ws.onopen = () => {
-        if (disposed) return;
-        wsFailureCount = 0;
-        backoffMs = 800;
-        setConnection('ws');
+      nextWs.onopen = () => {
+        if (disposed || gen !== streamGeneration) return;
+        // Do NOT reset wsFailureCount / backoffMs here; wait for the first valid snapshot frame
+        // so immediate open+close flaps still back off and fall back cleanly to SSE.
       };
 
-      ws.onmessage = (event) => {
-        if (disposed) return;
+      nextWs.onmessage = (event) => {
+        if (disposed || gen !== streamGeneration) return;
         try {
           const msg = JSON.parse(String(event.data)) as {
-            type?: string;
-            payload?: CollabSnapshot;
+            type?: unknown;
+            payload?: unknown;
           };
-          if (msg.type === 'snapshot' && msg.payload) {
-            setSnapshot(msg.payload);
-            setConnection('ws');
+          if (msg.type === 'snapshot' && msg.payload !== undefined) {
+            if (acceptSnapshot(msg.payload, 'ws', !gotSnapshotThisConn)) {
+              gotSnapshotThisConn = true;
+              wsFailureCount = 0;
+              backoffMs = 800;
+              setConnection('ws');
+            }
           }
         } catch {
-          // Ignore malformed WS frame
+          // Ignore malformed WS frame and preserve last valid snapshot
         }
       };
 
-      ws.onerror = () => {
+      nextWs.onerror = () => {
         // Handled cleanly in onclose
       };
 
-      ws.onclose = () => {
-        if (disposed) return;
-        ws = null;
+      nextWs.onclose = () => {
+        if (disposed || gen !== streamGeneration) return;
+        if (ws === nextWs) ws = null;
         wsFailureCount += 1;
         setConnection('reconnecting');
 
         if (wsFailureCount >= 2) {
           connectSse();
         } else {
+          const delay = backoffMs;
+          backoffMs = Math.min(Math.round(backoffMs * 1.6), 6000);
           reconnectTimer = window.setTimeout(() => {
-            connectWs();
-          }, backoffMs);
-          backoffMs = Math.min(backoffMs * 1.6, 6000);
+            if (!disposed && gen === streamGeneration) {
+              connectWs();
+            }
+          }, delay);
         }
       };
     };
 
-    // Hydrate initial snapshot immediately over HTTP if reachable
-    void fetch(`${origin}/api/snapshot`)
-      .then((res) => (res.ok ? (res.json() as Promise<CollabSnapshot>) : null))
+    // Prefetch session token if not embedded (e.g., Vite dev server)
+    void ensureSessionToken();
+
+    // Hydrate initial snapshot immediately over HTTP if reachable (monotonic version check guards against races)
+    void fetch(`${origin}/api/snapshot`, {
+      cache: 'no-store',
+      signal: httpAbortController.signal
+    })
+      .then((res) => (res.ok ? (res.json() as Promise<unknown>) : null))
       .then((snap) => {
-        if (!disposed && snap) {
-          setSnapshot(snap);
+        if (!disposed && snap !== null) {
+          acceptSnapshot(snap, 'http', false);
         }
       })
       .catch(() => {
@@ -214,20 +344,24 @@ export function useFleetStream(): UseFleetStreamResult {
 
     return () => {
       disposed = true;
+      httpAbortController.abort();
       cleanupStreams();
     };
-  }, [useLocalDemo]);
+  }, [useLocalDemo, ensureSessionToken]);
 
   const postDemoControl = useCallback(
     async (body: Record<string, unknown>) => {
       const origin = resolveBridgeOrigin();
+      const token = await ensureSessionToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers['X-FleetCanvas-Token'] = token;
       await fetch(`${origin}/api/demo/control`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(body)
       }).catch(() => undefined);
     },
-    []
+    [ensureSessionToken]
   );
 
   const toggleDemoPause = useCallback(() => {
@@ -294,20 +428,23 @@ export function useFleetStream(): UseFleetStreamResult {
       }
       try {
         const origin = resolveBridgeOrigin();
+        const token = await ensureSessionToken();
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (token) headers['X-FleetCanvas-Token'] = token;
         const res = await fetch(`${origin}/api/focus`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({ workspaceId, terminalId })
         });
         if (!res.ok) {
           return { focused: false, via: 'none', reason: '本地桥接服务暂未响应跳转请求' };
         }
-        return (await res.json()) as FocusActionResult;
+        return parseFocusResult(await res.json());
       } catch {
         return { focused: false, via: 'none', reason: '无法连接本地桥接服务' };
       }
     },
-    [useLocalDemo]
+    [useLocalDemo, ensureSessionToken]
   );
 
   const switchToLocalDemo = useCallback(() => {

@@ -21,11 +21,18 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:4321',
-      '/events': 'http://127.0.0.1:4321',
+      '/api': {
+        target: 'http://127.0.0.1:4321',
+        changeOrigin: true
+      },
+      '/events': {
+        target: 'http://127.0.0.1:4321',
+        changeOrigin: true
+      },
       '/ws': {
         target: 'ws://127.0.0.1:4321',
-        ws: true
+        ws: true,
+        changeOrigin: true
       }
     }
   }

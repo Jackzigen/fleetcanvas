@@ -24,23 +24,39 @@ interface TopToolbarProps {
   onSwitchToLocalDemo: () => void;
 }
 
-function connectionBadge(connection: ConnectionKind, mode: CollabSnapshot['mode']): {
+function connectionBadge(
+  connection: ConnectionKind,
+  snapshot: CollabSnapshot
+): {
   dot: string;
   label: string;
 } {
   if (connection === 'local-demo') {
     return { dot: 'bg-indigo-500', label: '内置 30 秒离线演示' };
   }
-  if (connection === 'ws') {
-    return {
-      dot: 'bg-emerald-500',
-      label: mode === 'demo' ? 'Bridge 演示流 (WS)' : '实时联动 Orca (WS)'
-    };
+  if (connection === 'reconnecting') {
+    return { dot: 'bg-amber-400 animate-pulse', label: '正在重连本地桥接...' };
   }
-  if (connection === 'sse') {
-    return { dot: 'bg-emerald-500', label: '实时联动 (SSE)' };
+
+  const transport = connection === 'ws' ? 'WS' : 'SSE';
+  if (snapshot.mode === 'demo') {
+    return { dot: 'bg-emerald-500', label: `Bridge 演示流 (${transport})` };
   }
-  return { dot: 'bg-amber-400 animate-pulse', label: '正在重连本地桥接...' };
+
+  const primary =
+    snapshot.mode === 'plugin' ? snapshot.sourceHealth.hostApi : snapshot.sourceHealth.cli;
+  const gitScan = snapshot.sourceHealth.gitScan;
+
+  if (primary.status === 'unavailable') {
+    return { dot: 'bg-amber-500', label: `桥接已连 · Orca 未就绪 (${transport})` };
+  }
+  if (primary.status === 'degraded' || gitScan.status === 'degraded') {
+    return { dot: 'bg-amber-500', label: `桥接已连 · 数据降级 (${transport})` };
+  }
+  if (primary.status === 'idle') {
+    return { dot: 'bg-sky-500', label: `桥接已连 · 等待 Orca (${transport})` };
+  }
+  return { dot: 'bg-emerald-500', label: `实时联动 Orca (${transport})` };
 }
 
 export function TopToolbar({
@@ -54,8 +70,8 @@ export function TopToolbar({
   onFitView,
   onSwitchToLocalDemo
 }: TopToolbarProps) {
-  const conn = connectionBadge(connection, snapshot.mode);
-  const gateTotal = snapshot.stats.waitingCount + snapshot.stats.blockedCount;
+  const conn = connectionBadge(connection, snapshot);
+  const gateTotal = snapshot.gates.length;
 
   return (
     <header className="pointer-events-auto flex flex-wrap items-center gap-2.5 rounded-2xl border border-slate-200/90 bg-white/94 px-3.5 py-2 shadow-[0_10px_30px_rgba(15,23,42,0.08)] backdrop-blur-md">

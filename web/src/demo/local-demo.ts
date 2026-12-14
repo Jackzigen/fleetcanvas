@@ -491,7 +491,12 @@ export function buildLocalDemoSnapshot(state: LocalDemoState, now = Date.now()):
 
   const activities: ActivityEvent[] = [];
   if (testsPassed) {
-    activities.push({ id: 'd-6', timestamp: now, kind: 'test', message: '4 个 Worktree 单元测试全部绿灯通过' });
+    activities.push({
+      id: 'd-6',
+      timestamp: now,
+      kind: 'test',
+      message: `${workspaces.length} 个 Worktree 单元测试全部绿灯通过`
+    });
   }
   if (t >= 19 || approvedAgy || approvedCodex) {
     activities.push({ id: 'd-5', timestamp: now - 2000, kind: 'gate', message: '审批已放行，Codex 改用 auth-adapter 解除文件碰撞' });

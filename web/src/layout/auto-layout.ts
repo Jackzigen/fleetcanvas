@@ -274,10 +274,17 @@ export function buildFleetGraph(
   >();
 
   for (const conflict of snapshot.conflicts) {
-    // Group participants by workspaceId so we connect distinct worktrees cleanly
+    // Group participants by workspaceId, preferring an agent whose cursor directly touches the conflicting file
     const byWs = new Map<string, (typeof conflict.participants)[number]>();
     for (const p of conflict.participants) {
-      if (!byWs.has(p.workspaceId)) {
+      const existing = byWs.get(p.workspaceId);
+      if (!existing) {
+        byWs.set(p.workspaceId, p);
+        continue;
+      }
+      const existingMatchesFile = cursorByAgent.get(existing.agentId)?.filePath === conflict.filePath;
+      const candidateMatchesFile = cursorByAgent.get(p.agentId)?.filePath === conflict.filePath;
+      if (candidateMatchesFile && !existingMatchesFile) {
         byWs.set(p.workspaceId, p);
       }
     }
@@ -288,16 +295,21 @@ export function buildFleetGraph(
         const b = reps[j];
         if (!a || !b) continue;
 
-        const nodeA = agentPositions.has(a.agentId)
-          ? `agent:${a.agentId}`
-          : worktreeRects.has(a.workspaceId)
-            ? `ws:${a.workspaceId}`
-            : null;
-        const nodeB = agentPositions.has(b.agentId)
-          ? `agent:${b.agentId}`
-          : worktreeRects.has(b.workspaceId)
-            ? `ws:${b.workspaceId}`
-            : null;
+        const aIsWorktreeNode = a.agentId.startsWith('worktree:');
+        const bIsWorktreeNode = b.agentId.startsWith('worktree:');
+
+        const nodeA =
+          !aIsWorktreeNode && agentPositions.has(a.agentId)
+            ? `agent:${a.agentId}`
+            : worktreeRects.has(a.workspaceId)
+              ? `ws:${a.workspaceId}`
+              : null;
+        const nodeB =
+          !bIsWorktreeNode && agentPositions.has(b.agentId)
+            ? `agent:${b.agentId}`
+            : worktreeRects.has(b.workspaceId)
+              ? `ws:${b.workspaceId}`
+              : null;
         if (!nodeA || !nodeB || nodeA === nodeB) continue;
 
         const [sourceId, targetId] = nodeA < nodeB ? [nodeA, nodeB] : [nodeB, nodeA];

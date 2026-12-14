@@ -9,6 +9,7 @@ export interface LineDelta {
 
 export interface GitFileChange {
   filePath: string;
+  renamedFrom?: string;
   statusCode: string;
   added: number;
   removed: number;
@@ -34,11 +35,14 @@ export interface WorkspaceNodeData {
   kind: 'worktree' | 'folder';
   hostId: string | null;
   repoKey: string | null;
+  worktreeKey?: string | null;
   isGitRepo: boolean;
   dirtyFiles: GitFileChange[];
   modules: string[];
   testStatus: TestBadgeStatus;
   lastActivityAt: number | null;
+  scanStale?: boolean;
+  lastScanError?: string | null;
 }
 
 export interface PresenceRecord {
@@ -54,6 +58,7 @@ export interface PresenceRecord {
   terminalId: string | null;
   paneKey: string | null;
   parentAgentId: string | null;
+  taskId?: string | null;
   taskTitle: string | null;
   stateStartedAt: number;
   lastSeenAt: number;
@@ -141,6 +146,7 @@ export interface CollabStats {
 
 export interface CollabSnapshot {
   version: number;
+  bootId?: string;
   timestamp: number;
   mode: BridgeMode;
   sourceHealth: {
@@ -157,4 +163,88 @@ export interface CollabSnapshot {
   handoffs: HandoffPulse[];
   activities: ActivityEvent[];
   stats: CollabStats;
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidAdapterHealth(value: unknown): value is AdapterHealthStatus {
+  if (!isObjectRecord(value)) return false;
+  return (
+    (value.status === 'idle' ||
+      value.status === 'connected' ||
+      value.status === 'degraded' ||
+      value.status === 'unavailable') &&
+    (value.lastSuccessAt === null || typeof value.lastSuccessAt === 'number') &&
+    (value.lastError === null || typeof value.lastError === 'string')
+  );
+}
+
+/**
+ * Runtime structural validator for incoming Bridge HTTP / WS / SSE snapshot payloads.
+ * Rejects malformed or partial payloads before they can throw inside React rendering.
+ */
+export function isValidCollabSnapshot(value: unknown): value is CollabSnapshot {
+  if (!isObjectRecord(value)) return false;
+  if (typeof value.version !== 'number' || !Number.isFinite(value.version)) return false;
+  if (typeof value.timestamp !== 'number' || !Number.isFinite(value.timestamp)) return false;
+  if (value.mode !== 'demo' && value.mode !== 'watch' && value.mode !== 'plugin') return false;
+  if (value.bootId !== undefined && typeof value.bootId !== 'string') return false;
+
+  if (!isObjectRecord(value.sourceHealth)) return false;
+  if (
+    !isValidAdapterHealth(value.sourceHealth.hostApi) ||
+    !isValidAdapterHealth(value.sourceHealth.cli) ||
+    !isValidAdapterHealth(value.sourceHealth.gitScan)
+  ) {
+    return false;
+  }
+
+  if (
+    !Array.isArray(value.projects) ||
+    !Array.isArray(value.workspaces) ||
+    !Array.isArray(value.agents) ||
+    !Array.isArray(value.cursors) ||
+    !Array.isArray(value.conflicts) ||
+    !Array.isArray(value.gates) ||
+    !Array.isArray(value.handoffs) ||
+    !Array.isArray(value.activities)
+  ) {
+    return false;
+  }
+
+  if (!isObjectRecord(value.stats)) return false;
+  const stats = value.stats;
+  const numericStatKeys = [
+    'totalAgents',
+    'workingCount',
+    'waitingCount',
+    'blockedCount',
+    'doneCount',
+    'disconnectedCount',
+    'conflictCount',
+    'dirtyFileCount'
+  ] as const;
+  for (const key of numericStatKeys) {
+    if (typeof stats[key] !== 'number' || !Number.isFinite(stats[key])) return false;
+  }
+
+  for (const ws of value.workspaces) {
+    if (!isObjectRecord(ws) || typeof ws.id !== 'string' || !Array.isArray(ws.dirtyFiles)) {
+      return false;
+    }
+  }
+  for (const agent of value.agents) {
+    if (
+      !isObjectRecord(agent) ||
+      typeof agent.id !== 'string' ||
+      typeof agent.name !== 'string' ||
+      typeof agent.state !== 'string'
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 }

@@ -8,6 +8,8 @@
 
 ## 30 秒交互演示
 
+![FleetCanvas 演示：5 个 AI 同事并行开发，src/auth/middleware.ts 触发红色撞车告警线，审批举手浮现至「待我拍板」浮岛](docs/demo.gif)
+
 *5 个 AI 同事在 4 个 Git Worktree 上并行开发 → 两位同事同时修改 `src/auth/middleware.ts` 瞬间拉出红色脉冲撞车告警线 → 审批举手浮现至右上角「待我拍板」浮岛 → 放行后测试全绿。*
 
 无需安装 Orca，一行命令立刻在本地体验 30 秒高密度剧本：

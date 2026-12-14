@@ -8,6 +8,8 @@
 
 ## Interactive 30-Second Preview
 
+![FleetCanvas demo: 5 AI teammates coding concurrently, a red collision arc firing on src/auth/middleware.ts, approval hands raising in the Needs-You island](docs/demo.gif)
+
 *Watch 5 AI teammates code concurrently across 4 Git worktrees → two agents touch `src/auth/middleware.ts` and trigger a pulsing red collision arc → approval hands raise in the "Needs You" floating island → tests turn green.*
 
 Try the built-in interactive 30-second simulation right now with one command (no Orca installation required):
